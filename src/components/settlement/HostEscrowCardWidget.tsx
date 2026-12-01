@@ -3,31 +3,37 @@
 import {
   Clock,
   Landmark,
+  Loader2,
+  RotateCcw,
   ScanLine,
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
 
 interface HostEscrowCardWidgetProps {
-  passengerCount: number;
+  heldPayerCount: number;
+  collectedEscrowAmount: number;
   preDepositPerPerson: number;
   hostPayoutAccountMasked: string;
   isHost: boolean;
+  cancelling: boolean;
   onOpenReceiptOcr: () => void;
+  onCancelSettlement: () => Promise<void>;
 }
 
 export function HostEscrowCardWidget({
-  passengerCount,
+  heldPayerCount,
+  collectedEscrowAmount,
   preDepositPerPerson,
   hostPayoutAccountMasked,
   isHost,
+  cancelling,
   onOpenReceiptOcr,
+  onCancelSettlement,
 }: HostEscrowCardWidgetProps) {
-  const escrowTotal = preDepositPerPerson * Math.max(0, passengerCount);
-
   return (
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-5">
-      {/* 좌측: 에스크로 보관 확인 & 방장 정산 계좌 카드 */}
+      {/* 좌측: 원장 기반 에스크로 보관 확인 & 방장 정산 계좌 카드 */}
       <div className="relative overflow-hidden rounded-3xl bg-gradient-to-br from-[#0F2622] via-[#173832] to-[#11191D] p-5 text-white shadow-floating sm:p-6 lg:col-span-3">
         <div
           aria-hidden="true"
@@ -49,7 +55,7 @@ export function HostEscrowCardWidget({
               </span>
             </div>
             <p className="mt-0.5 text-[10px] text-white/55">
-              동승자 120% 예치금 안심 보관 완료 · 먹튀 0% 보장
+              개별 원장 확인 완료 · 임의 퇴장 잠금 · 먹튀 0% 보장
             </p>
           </div>
 
@@ -58,15 +64,15 @@ export function HostEscrowCardWidget({
           </div>
         </div>
 
-        {/* 보관 총액 */}
+        {/* 실제 원장(HELD) 기준 보관 총액 */}
         <div className="relative mt-6">
           <span className="text-[11px] font-medium text-white/60">
-            동승자 {passengerCount}명 안심 예치 보관금 (1인{" "}
+            동승자 {heldPayerCount}명 실제 예치 보관금 (1인{" "}
             {preDepositPerPerson.toLocaleString("ko-KR")}원)
           </span>
           <div className="mt-1 flex items-baseline gap-1">
             <span className="tnum text-2xl font-bold tracking-tight text-white sm:text-3xl">
-              {escrowTotal.toLocaleString("ko-KR")}
+              {collectedEscrowAmount.toLocaleString("ko-KR")}
             </span>
             <span className="text-sm font-semibold text-emerald-200">원</span>
           </div>
@@ -94,14 +100,14 @@ export function HostEscrowCardWidget({
         </div>
       </div>
 
-      {/* 우측: 결제 진행 안내 & 영수증 OCR CTA */}
+      {/* 우측: 결제 진행 안내 & 영수증 OCR CTA + 탑승 전 운행 취소 */}
       <div className="flex flex-col justify-between rounded-3xl border border-sand-200/90 bg-sand-50 p-5 lg:col-span-2">
         <div>
           <div className="flex items-center gap-1.5 text-xs font-bold text-ink-900">
             <ShieldCheck className="h-4 w-4 text-emerald-600" />
             <span>
               {isHost
-                ? "본인 카드로 편하게 결제해 주세요"
+                ? "지금 본인 카드로 택시를 결제해 주세요"
                 : "동승자 전원 예치가 완료됐어요"}
             </span>
           </div>
@@ -120,28 +126,43 @@ export function HostEscrowCardWidget({
               <span>
                 하차 후 영수증을 스캔하면{" "}
                 <strong>동승자 몫은 방장 계좌로 즉시 입금</strong>되고,{" "}
-                <strong>남은 20% 차액은 동승자에게 자동 환급</strong>됩니다.
+                <strong>남은 차액은 동승자에게 자동 환급</strong>됩니다.
               </span>
             </li>
           </ul>
         </div>
 
-        <div className="mt-4 border-t border-sand-200/80 pt-3">
+        <div className="mt-4 space-y-2 border-t border-sand-200/80 pt-3">
           {isHost ? (
-            <button
-              type="button"
-              onClick={onOpenReceiptOcr}
-              className="inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-ink-900 px-4 py-3 text-xs font-semibold text-white shadow-sm transition hover:bg-ink-700 active:scale-[0.98]"
-            >
-              <ScanLine className="h-4 w-4" />
-              <span>하차 완료 · 영수증 OCR 정산하기</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={onOpenReceiptOcr}
+                className="inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-ink-900 px-4 py-3 text-xs font-semibold text-white shadow-sm transition hover:bg-ink-700 active:scale-[0.98]"
+              >
+                <ScanLine className="h-4 w-4" />
+                <span>하차 완료 · 영수증 OCR 정산하기</span>
+              </button>
+              <button
+                type="button"
+                disabled={cancelling}
+                onClick={() => void onCancelSettlement()}
+                className="inline-flex w-full items-center justify-center gap-1.5 rounded-2xl border border-sand-300 bg-white px-4 py-2 text-[11px] font-semibold text-ink-600 transition hover:border-accent-amber/50 hover:bg-accent-amber/5 hover:text-accent-amber disabled:opacity-50"
+              >
+                {cancelling ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RotateCcw className="h-3.5 w-3.5" />
+                )}
+                <span>탑승 전 운행 취소 · 전원 100% 환불</span>
+              </button>
+            </>
           ) : (
             <div className="flex items-center gap-2 rounded-2xl border border-sand-200 bg-white px-3.5 py-3 text-[11px] font-medium text-ink-600">
               <Sparkles className="h-4 w-4 shrink-0 text-accent-amber" />
               <span>
-                방장님이 본인 카드로 결제 후 영수증을 스캔하면 내 차액이 자동
-                환급됩니다.
+                탑승·결제 진행 중에는 임의 퇴장이 제한됩니다. 탑승 전 취소가
+                필요하면 방장에게 운행 취소를 요청해 주세요.
               </span>
             </div>
           )}

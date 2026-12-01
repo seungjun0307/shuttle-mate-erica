@@ -7,6 +7,8 @@ import {
   Copy,
   Eye,
   EyeOff,
+  Loader2,
+  RotateCcw,
   ScanLine,
   ShieldCheck,
   Sparkles,
@@ -18,15 +20,21 @@ import { generateMockVirtualCard } from "@/lib/settlement";
 interface VirtualCardWidgetProps {
   roomId: string;
   limitAmount: number;
+  collectedEscrowAmount: number;
   isHost: boolean;
+  cancelling: boolean;
   onOpenReceiptOcr: () => void;
+  onCancelSettlement: () => Promise<void>;
 }
 
 export function VirtualCardWidget({
   roomId,
   limitAmount,
+  collectedEscrowAmount,
   isHost,
+  cancelling,
   onOpenReceiptOcr,
+  onCancelSettlement,
 }: VirtualCardWidgetProps) {
   const { showToast } = useToast();
   const [revealCvc, setRevealCvc] = useState(false);
@@ -184,7 +192,10 @@ export function VirtualCardWidget({
               </span>
             </span>
             <p className="tnum mt-0.5 text-sm font-bold text-white">
-              한도 {limitAmount.toLocaleString("ko-KR")}원
+              한도 {limitAmount.toLocaleString("ko-KR")}원{" "}
+              <span className="text-[10px] font-normal text-white/60">
+                (실예치 {collectedEscrowAmount.toLocaleString("ko-KR")}원)
+              </span>
             </p>
           </div>
         </div>
@@ -222,22 +233,37 @@ export function VirtualCardWidget({
           </ul>
         </div>
 
-        <div className="mt-4 pt-3 border-t border-sand-200/80">
+        <div className="mt-4 space-y-2 border-t border-sand-200/80 pt-3">
           {isHost ? (
-            <button
-              type="button"
-              onClick={onOpenReceiptOcr}
-              className="inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-ink-900 px-4 py-3 text-xs font-semibold text-white shadow-sm transition hover:bg-ink-700 active:scale-[0.98]"
-            >
-              <ScanLine className="h-4 w-4" />
-              <span>하차 완료 · 영수증 OCR 정산하기</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={onOpenReceiptOcr}
+                className="inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-ink-900 px-4 py-3 text-xs font-semibold text-white shadow-sm transition hover:bg-ink-700 active:scale-[0.98]"
+              >
+                <ScanLine className="h-4 w-4" />
+                <span>하차 완료 · 영수증 OCR 정산하기</span>
+              </button>
+              <button
+                type="button"
+                disabled={cancelling}
+                onClick={() => void onCancelSettlement()}
+                className="inline-flex w-full items-center justify-center gap-1.5 rounded-2xl border border-sand-300 bg-white px-4 py-2 text-[11px] font-semibold text-ink-600 transition hover:border-accent-amber/50 hover:bg-accent-amber/5 hover:text-accent-amber disabled:opacity-50"
+              >
+                {cancelling ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RotateCcw className="h-3.5 w-3.5" />
+                )}
+                <span>탑승 전 운행 취소 · 카드 폐기 및 전원 환불</span>
+              </button>
+            </>
           ) : (
-            <div className="flex items-center gap-2 rounded-2xl bg-white px-3.5 py-3 text-[11px] font-medium text-ink-600 border border-sand-200">
+            <div className="flex items-center gap-2 rounded-2xl border border-sand-200 bg-white px-3.5 py-3 text-[11px] font-medium text-ink-600">
               <Sparkles className="h-4 w-4 shrink-0 text-accent-amber" />
               <span>
-                방장이 하차 후 영수증을 스캔하면 내 화면에도 환급 영수증이 자동
-                반영됩니다.
+                전원 예치가 완료되어 임의 퇴장이 제한됩니다. 방장이 하차 후
+                영수증을 스캔하면 환급 영수증이 자동 반영됩니다.
               </span>
             </div>
           )}

@@ -15,6 +15,7 @@ import {
   Crown,
   ExternalLink,
   Loader2,
+  Lock,
   LogOut,
   MapPin,
   MessageSquare,
@@ -156,6 +157,11 @@ export function RoomDetailClient({ roomId }: RoomDetailClientProps) {
   const isCompleted = room.status === "COMPLETED";
   const isCancelled = room.status === "CANCELLED";
   const settlementStage = room.settlement?.stage ?? "IDLE";
+  const isLeaveLocked =
+    isCompleted ||
+    settlementStage === "HOST_ESCROW_READY" ||
+    settlementStage === "VIRTUAL_CARD_ISSUED" ||
+    settlementStage === "SETTLED";
 
   const scrollToSettlement = () => {
     document
@@ -301,6 +307,8 @@ export function RoomDetailClient({ roomId }: RoomDetailClientProps) {
         room?: RoomDTO;
         promotedHostId?: string | null;
         cancelled?: boolean;
+        refundedCount?: number;
+        refundedAmount?: number;
         message?: string;
       } | null;
 
@@ -310,15 +318,23 @@ export function RoomDetailClient({ roomId }: RoomDetailClientProps) {
       }
 
       setRoom(payload.room);
+      const refundSuffix =
+        payload.refundedCount && payload.refundedCount > 0
+          ? ` (기존 예치금 ${payload.refundedCount}건 · ${(payload.refundedAmount ?? 0).toLocaleString("ko-KR")}원 100% 자동 환불)`
+          : "";
       if (payload.cancelled) {
-        showToast("마지막 인원이 퇴장하여 택시팟이 자동 종료되었습니다.");
+        showToast(
+          `마지막 인원이 퇴장하여 택시팟이 자동 종료되었습니다.${refundSuffix}`
+        );
         router.push("/");
         return;
       }
       if (payload.promotedHostId) {
-        showToast("퇴장 완료 · 다음 입장자에게 방장 권한이 자동 위임되었습니다.");
+        showToast(
+          `퇴장 완료 · 다음 입장자에게 방장 권한이 자동 위임되었습니다.${refundSuffix}`
+        );
       } else {
-        showToast("택시팟에서 퇴장했습니다.");
+        showToast(`택시팟에서 퇴장했습니다.${refundSuffix}`);
       }
     } catch {
       showToast("네트워크 오류가 발생했습니다.", "warning");
@@ -603,31 +619,46 @@ export function RoomDetailClient({ roomId }: RoomDetailClientProps) {
                 >
                   <CreditCard className="h-4 w-4" />
                   <span>
-                    {settlementStage === "SETTLED"
-                      ? "정산 영수증 · 동승자 매너 평가하기"
-                      : settlementStage === "HOST_ESCROW_READY"
-                        ? "본인카드 결제 · 영수증 OCR 정산하기"
-                        : settlementStage === "VIRTUAL_CARD_ISSUED"
-                          ? "1회용 가상카드 · 영수증 OCR 정산하기"
-                          : "안심 120% 에스크로 정산 시작"}
+                    {room.status === "RECRUITING"
+                      ? isHost && room.members.length >= 2
+                        ? `현재 ${room.members.length}명으로 모집 마감 · 정산 시작`
+                        : "모집 마감 후 120% 안심 정산 시작"
+                      : settlementStage === "SETTLED"
+                        ? "정산 영수증 · 동승자 매너 평가하기"
+                        : settlementStage === "HOST_ESCROW_READY"
+                          ? "본인카드 결제 · 영수증 OCR 정산하기"
+                          : settlementStage === "VIRTUAL_CARD_ISSUED"
+                            ? "1회용 가상카드 · 영수증 OCR 정산하기"
+                            : "안심 120% 에스크로 정산 진행"}
                   </span>
                 </button>
 
-                {!isCompleted && (
-                  <button
-                    type="button"
-                    disabled={leaving}
-                    onClick={handleLeave}
-                    className="inline-flex items-center justify-center gap-1.5 rounded-2xl border border-sand-300 bg-white px-4 py-3.5 text-xs font-semibold text-ink-700 transition hover:border-accent-amber/50 hover:bg-accent-amber/5 hover:text-accent-amber active:scale-[0.98] disabled:opacity-50"
-                  >
-                    {leaving ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <LogOut className="h-3.5 w-3.5" />
-                    )}
-                    <span>{isHost ? "방장 퇴장(권한 위임)" : "팟 나가기"}</span>
-                  </button>
-                )}
+                {!isCompleted &&
+                  (isLeaveLocked ? (
+                    <span
+                      title="전원 예치가 완료되어 임의 퇴장이 잠겨 있습니다. 합의 취소는 방장의 운행 취소를 이용해 주세요."
+                      className="inline-flex items-center justify-center gap-1.5 rounded-2xl border border-sand-200 bg-sand-50 px-4 py-3.5 text-xs font-semibold text-ink-400"
+                    >
+                      <Lock className="h-3.5 w-3.5" />
+                      <span>예치 완료 · 임의 퇴장 잠금</span>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={leaving}
+                      onClick={handleLeave}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-2xl border border-sand-300 bg-white px-4 py-3.5 text-xs font-semibold text-ink-700 transition hover:border-accent-amber/50 hover:bg-accent-amber/5 hover:text-accent-amber active:scale-[0.98] disabled:opacity-50"
+                    >
+                      {leaving ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <LogOut className="h-3.5 w-3.5" />
+                      )}
+                      <span>
+                        {isHost ? "방장 퇴장(권한 위임)" : "팟 나가기"}
+                      </span>
+                    </button>
+                  ))}
               </>
             )}
           </div>
@@ -904,6 +935,15 @@ export function RoomDetailClient({ roomId }: RoomDetailClientProps) {
                 />
               ) : (
                 room.messages.map((msg) => {
+                  if (msg.userId === "system") {
+                    return (
+                      <div key={msg.id} className="flex justify-center py-0.5">
+                        <span className="rounded-full border border-sand-200 bg-white/90 px-3 py-1 text-center text-[11px] font-medium text-ink-600 shadow-xs">
+                          {msg.content}
+                        </span>
+                      </div>
+                    );
+                  }
                   const isMine = msg.userId === user.userId;
                   return (
                     <div

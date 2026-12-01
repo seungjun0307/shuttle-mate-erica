@@ -24,7 +24,6 @@ interface MockPgPaymentModalProps {
   preDepositPerPerson: number;
   preDepositTotal: number;
   onConfirmMyDeposit: () => Promise<void>;
-  onConfirmDemoAllDeposits: () => Promise<void>;
 }
 
 type MockMethodId = "paymoney" | "card" | "account";
@@ -65,56 +64,48 @@ export function MockPgPaymentModal({
   preDepositPerPerson,
   preDepositTotal,
   onConfirmMyDeposit,
-  onConfirmDemoAllDeposits,
 }: MockPgPaymentModalProps) {
   const isHostEscrow = mode === "HOST_CARD_ESCROW";
-  const passengerCount = Math.max(1, memberCount - 1);
   const [method, setMethod] = useState<MockMethodId>("paymoney");
-  const [processingMode, setProcessingMode] = useState<
-    null | "single" | "all"
-  >(null);
+  const [processing, setProcessing] = useState(false);
   const [doneStep, setDoneStep] = useState(false);
 
   useEffect(() => {
     if (!open) return;
-    setProcessingMode(null);
+    setProcessing(false);
     setDoneStep(false);
   }, [open]);
 
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !processingMode) onClose();
+      if (e.key === "Escape" && !processing) onClose();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, processingMode, onClose]);
+  }, [open, processing, onClose]);
 
   if (!open) return null;
 
-  const basePerPerson = Math.round(estimatedFare / Math.max(1, memberCount));
+  const basePerPerson = Math.floor(estimatedFare / Math.max(1, memberCount));
   const bufferPerPerson = Math.max(0, preDepositPerPerson - basePerPerson);
 
-  const runPayment = async (mode: "single" | "all") => {
-    if (processingMode) return;
-    setProcessingMode(mode);
+  const runPayment = async () => {
+    if (processing) return;
+    setProcessing(true);
 
     // 실제 PG 승인 체감을 주는 짧은 시뮬레이션 딜레이
-    await new Promise((resolve) => setTimeout(resolve, 850));
+    await new Promise((resolve) => setTimeout(resolve, 750));
 
     try {
-      if (mode === "single") {
-        await onConfirmMyDeposit();
-      } else {
-        await onConfirmDemoAllDeposits();
-      }
+      await onConfirmMyDeposit();
       setDoneStep(true);
       setTimeout(() => {
-        setProcessingMode(null);
+        setProcessing(false);
         onClose();
       }, 650);
     } catch {
-      setProcessingMode(null);
+      setProcessing(false);
     }
   };
 
@@ -124,7 +115,7 @@ export function MockPgPaymentModal({
       aria-modal="true"
       aria-labelledby="mock-pg-title"
       className="fixed inset-0 z-50 flex items-end justify-center bg-ink-900/45 p-0 backdrop-blur-sm sm:items-center sm:p-4"
-      onClick={() => !processingMode && onClose()}
+      onClick={() => !processing && onClose()}
     >
       <div
         className="w-full max-w-md overflow-hidden rounded-t-3xl border border-sand-200 bg-white shadow-2xl animate-fade-up sm:rounded-3xl"
@@ -152,7 +143,7 @@ export function MockPgPaymentModal({
           </div>
           <button
             type="button"
-            disabled={Boolean(processingMode)}
+            disabled={processing}
             onClick={onClose}
             aria-label="모의 결제창 닫기"
             className="flex h-8 w-8 items-center justify-center rounded-xl text-ink-500 transition hover:bg-sand-100 hover:text-ink-900 disabled:opacity-40"
@@ -229,7 +220,7 @@ export function MockPgPaymentModal({
                     <button
                       key={item.id}
                       type="button"
-                      disabled={Boolean(processingMode)}
+                      disabled={processing}
                       onClick={() => setMethod(item.id)}
                       className={cn(
                         "flex w-full items-center gap-3 rounded-2xl border px-3.5 py-3 text-left transition active:scale-[0.99]",
@@ -293,39 +284,19 @@ export function MockPgPaymentModal({
                 </span>
               </p>
 
-              {/* 결제 액션 */}
-              <div className="space-y-2 pt-1">
+              {/* 결제 액션 (본인 결제 전용 — 시연 일괄 버튼은 별도 도우미로 분리) */}
+              <div className="pt-1">
                 <button
                   type="button"
-                  disabled={Boolean(processingMode)}
-                  onClick={() => void runPayment("single")}
+                  disabled={processing}
+                  onClick={() => void runPayment()}
                   className="inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-ink-900 py-3.5 text-xs font-semibold text-white shadow-sm transition hover:bg-ink-700 active:scale-[0.98] disabled:opacity-60"
                 >
-                  {processingMode === "single" && (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  )}
+                  {processing && <Loader2 className="h-4 w-4 animate-spin" />}
                   <span>
-                    {processingMode === "single"
+                    {processing
                       ? "안심 에스크로 승인 중..."
-                      : `${preDepositPerPerson.toLocaleString("ko-KR")}원 모의 선결제하기`}
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  disabled={Boolean(processingMode)}
-                  onClick={() => void runPayment("all")}
-                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-2xl border border-sand-300 bg-sand-50 py-2.5 text-[11px] font-semibold text-ink-700 transition hover:bg-sand-100 active:scale-[0.98] disabled:opacity-60"
-                >
-                  {processingMode === "all" && (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  )}
-                  <span>
-                    {processingMode === "all"
-                      ? "전원 예치 시뮬레이션 중..."
-                      : isHostEscrow
-                        ? `발표 시연용 · 동승자 ${passengerCount}명 전원 예치 일괄 완료`
-                        : `발표 시연용 · 참여자 ${memberCount}명 전원 일괄 선결제 완료`}
+                      : `내 예치금 ${preDepositPerPerson.toLocaleString("ko-KR")}원 안심 결제하기`}
                   </span>
                 </button>
               </div>

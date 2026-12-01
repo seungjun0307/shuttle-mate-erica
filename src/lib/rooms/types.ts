@@ -61,14 +61,19 @@ export interface LeaveRoomResult {
   room: RoomDTO;
   promotedHostId: string | null;
   cancelled: boolean;
+  refundedCount: number;
+  refundedAmount: number;
 }
 
 export type RoomErrorCode =
   | "ROOM_NOT_FOUND"
   | "ROOM_FULL"
   | "ROOM_NOT_RECRUITING"
+  | "ROOM_NOT_LOCKED"
   | "ALREADY_JOINED"
+  | "ALREADY_PAID"
   | "ALREADY_REVIEWED"
+  | "SETTLEMENT_LOCKED"
   | "NOT_A_MEMBER"
   | "FORBIDDEN"
   | "NO_AVAILABLE_ROOM"

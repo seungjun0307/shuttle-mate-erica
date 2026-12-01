@@ -207,15 +207,18 @@
 ---
 
 ### 3.9 `POST /api/rooms/[id]/settlement`
-방장 선택형 **에스크로 투트랙 정산**(`HOST_CARD_ESCROW` 기본·추천 vs `VIRTUAL_CARD` 선택)의 상태 전이를 처리합니다. `action` 판별 유니온(Discriminated Union)으로 엄격 검증합니다.
+5대 핀테크 불변식(`Lock-Before-Pay`, 개별 원장 집계, 이탈 자동 환불 롤백, 복식부기 0원 오차, 시연 도우미 서버 격리)을 강제하는 **에스크로 투트랙 정산 FSM**입니다.
 
 | `action` | 권한 | 동작 | 추가 필수 필드 |
 | --- | --- | --- | --- |
-| `select_mode` | **방장 전용** | 예치 시작 전(`IDLE`) 정산 트랙 전환 (`HOST_CARD_ESCROW` \| `VIRTUAL_CARD`) | `userId`, `mode` |
-| `pay_deposit` | 참여자 | 본인 120% 예치 완료 처리. 트랙 1은 **동승자만** 예치(방장 선결제 0원) → `HOST_ESCROW_READY`, 트랙 2는 전원 예치 → `VIRTUAL_CARD_ISSUED` | `userId` |
-| `demo_complete_all_deposits` | 참여자 | 시연용 일괄 예치 완료 (트랙 1: 동승자 전원, 트랙 2: 참여자 전원) | `userId` |
-| `submit_ocr_receipt` | **방장 전용** | 실결제 요금 1/N 재계산, 트랙 1은 방장 계좌 자동 입금(`hostPayoutAmount`) + 동승자 환급, 트랙 2는 전원 차액 환급 후 `SETTLED` / `COMPLETED` 전이 | `userId`, `actualFare` (`1,000~100,000` 정수), `ocrScenarioLabel`(선택) |
-| `reset_demo` | 참여자 | 발표 시연 재실행을 위해 정산·매너 평가 상태 초기화 (`settlement: null`, `reviews: []`, `status: "MATCHED"`) | `userId` |
+| `lock_room` | **방장 전용** | `RECRUITING` 방을 현재 인원(`2명 이상`)으로 조기 마감(`MATCHED`), 신규 입장 차단 및 예치 단가 고정 | `userId` |
+| `reopen_room` | **방장 전용** | `MATCHED + IDLE`(예치자 0명) 상태에서 최대 4인까지 추가 모집 재개 | `userId`, `nextMaxCapacity`(선택) |
+| `select_mode` | **방장 전용** | `MATCHED + IDLE`(예치자 0명) 상태에서 정산 트랙 전환 (`HOST_CARD_ESCROW` \| `VIRTUAL_CARD`) | `userId`, `mode` |
+| `pay_deposit` | 참여자 | `MATCHED` 상태에서만 본인 120% 예치 원장(`HELD`) 기록 (중복 시 `409 ALREADY_PAID`). 전원 충족 시 `HOST_ESCROW_READY` 또는 `VIRTUAL_CARD_ISSUED` 전이 | `userId` |
+| `cancel_settlement` | **방장 전용** | `DEPOSIT_COLLECTING`/`READY` 단계 취소 → `HELD` 예치 원장 전원 `100% REFUNDED` 자동 환불 및 `IDLE` 복귀 | `userId`, `reopenRecruiting`(선택) |
+| `submit_ocr_receipt` | **방장 전용** | 예상 요금 200% 초과 차단 + 복식부기 0원 오차 계산(`hostNetShare + actualPerPerson × 동승자 수 === actualFare`) 후 `SETTLED` / `COMPLETED` 전이 | `userId`, `actualFare`, `ocrScenarioLabel`(선택) |
+| `demo_complete_all_deposits` | 참여자 *(데모 전용)* | `NEXT_PUBLIC_DEMO_MODE !== "false"`에서만 허용(비데모 `403`). 미예치자 일괄 `HELD` 처리 | `userId` |
+| `reset_demo` | 참여자 *(데모 전용)* | `NEXT_PUBLIC_DEMO_MODE !== "false"`에서만 허용(비데모 `403`). 정산·매너 평가 초기화 | `userId` |
 
 ---
 

@@ -334,6 +334,22 @@ test("정산 수학 & 파일 검증: 120% 예치·환급·초과 비상예치 �
   assert.equal(overflowCase.refundPerPerson, 0);
   assert.equal(overflowCase.extraChargePerPerson, 200);
 
+  // 2-1) 나누어 떨어지지 않는 요금 복식부기 0원 오차 검증 (5,500원 ÷ 3명 -> 동승자 1,833원 × 2 + 방장 1,834원 = 5,500원)
+  const indivisible = settlement.calculateFinalSettlement({
+    estimatedFare: 6000,
+    memberCount: 3,
+    actualFare: 5500,
+    mode: "HOST_CARD_ESCROW",
+  });
+  assert.equal(indivisible.actualPerPerson, 1833);
+  assert.equal(indivisible.hostNetShare, 1834);
+  assert.equal(indivisible.hostPayoutAmount, 3666);
+  assert.equal(
+    indivisible.hostNetShare + indivisible.actualPerPerson * 2,
+    5500,
+    "복식부기 영점 일치: 방장 실부담 + 동승자 실부담 합계는 실요금과 1원도 오차가 없어야 합니다."
+  );
+
   // 3) 시연용 가상카드 안전 프리픽스 검증 (4000 00)
   const card = settlement.generateMockVirtualCard("room-erica-01", 7200);
   assert.ok(card.cardNumberFormatted.startsWith("4000 00"));
@@ -698,5 +714,271 @@ test("API Rate Limiting(OWASP A07): 한도 초과 요청을 429 RATE_LIMITED로 
         windowMs: 60_000,
       }),
     (err) => err.code === "RATE_LIMITED" && err.statusCode === 429
+  );
+});
+
+test("불변식 ①(Lock-Before-Pay) & 조기마감(3/4명): 모집 중 예치 차단, 조기마감 후 성태 합류 차단, 재모집 복구", async () => {
+  repo.resetForTesting(false);
+  const room = await repo.createRoom({
+    direction: "toCampus",
+    origin: "한대앞역 2번 출구",
+    destination: "셔틀콕",
+    departureTime: "08:50",
+    memo: "3명 조기마감 테스트",
+    maxCapacity: 4,
+    estimatedFare: 6000,
+    host: { userId: "host_sj", nickname: "방장승준", trustScore: 44 },
+  });
+  await repo.joinRoomAtomic(room.id, { userId: "jiwoo", nickname: "지우", trustScore: 41 });
+  await repo.joinRoomAtomic(room.id, { userId: "juno", nickname: "준오", trustScore: 40 });
+
+  // A1: 아직 RECRUITING(3/4명) 상태에서는 예치 불가 -> 409 ROOM_NOT_LOCKED
+  await assert.rejects(
+    () =>
+      repo.processSettlementActionAtomic(room.id, {
+        action: "pay_deposit",
+        userId: "juno",
+      }),
+    (err) => err.code === "ROOM_NOT_LOCKED" && err.statusCode === 409
+  );
+
+  // A2: 방장이 현재 3명으로 조기 마감(lock_room)
+  const locked = await repo.processSettlementActionAtomic(room.id, {
+    action: "lock_room",
+    userId: "host_sj",
+  });
+  assert.equal(locked.status, "MATCHED");
+  assert.equal(locked.maxCapacity, 3);
+  assert.equal(locked.settlement.lockedMemberCount, 3);
+  assert.equal(locked.settlement.preDepositPerPerson, 2400);
+
+  // A4: 마감 후 성태가 합류 시도 -> 409 원천 차단!
+  await assert.rejects(
+    () =>
+      repo.joinRoomAtomic(room.id, {
+        userId: "seongtae",
+        nickname: "성태",
+        trustScore: 42,
+      }),
+    (err) => err.statusCode === 409
+  );
+
+  // A5: 아직 예치자 0명(IDLE)이므로 방장이 모집 재개(reopen_room) -> 성태 정상 합류!
+  const reopened = await repo.processSettlementActionAtomic(room.id, {
+    action: "reopen_room",
+    userId: "host_sj",
+    nextMaxCapacity: 4,
+  });
+  assert.equal(reopened.status, "RECRUITING");
+  assert.equal(reopened.maxCapacity, 4);
+
+  const joined = await repo.joinRoomAtomic(room.id, {
+    userId: "seongtae",
+    nickname: "성태",
+    trustScore: 42,
+  });
+  assert.equal(joined.matched, true);
+  assert.equal(joined.room.currentCount, 4);
+  assert.equal(joined.room.status, "MATCHED");
+});
+
+test("불변식 ②(원장 집계) & 중복 연타 차단: 준오만 결제·지우 미결제 시 실보관액 2,400원 고정 & 중복 결제 차단", async () => {
+  repo.resetForTesting(false);
+  const room = await repo.createRoom({
+    direction: "toCampus",
+    origin: "한대앞역 2번 출구",
+    destination: "셔틀콕",
+    departureTime: "08:55",
+    memo: "원장 무결성 테스트",
+    maxCapacity: 3,
+    estimatedFare: 6000,
+    host: { userId: "host_l", nickname: "방장", trustScore: 44 },
+  });
+  await repo.joinRoomAtomic(room.id, { userId: "jiwoo_l", nickname: "지우", trustScore: 41 });
+  await repo.joinRoomAtomic(room.id, { userId: "juno_l", nickname: "준오", trustScore: 40 });
+
+  // 준오만 결제 -> 지우가 미결제이므로 반드시 DEPOSIT_COLLECTING 유지 + 원장 실보관액 2,400원
+  const afterJuno = await repo.processSettlementActionAtomic(room.id, {
+    action: "pay_deposit",
+    userId: "juno_l",
+  });
+  assert.equal(afterJuno.settlement.stage, "DEPOSIT_COLLECTING");
+  assert.equal(afterJuno.settlement.collectedEscrowAmount, 2400);
+  assert.equal(afterJuno.settlement.deposits.length, 1);
+  assert.equal(afterJuno.settlement.deposits[0].status, "HELD");
+
+  // B5: 준오 중복 연타 5회 -> 전부 409 ALREADY_PAID 차단, 실보관액 2,400원 유지
+  const dupAttempts = await Promise.allSettled(
+    Array.from({ length: 5 }, () =>
+      repo.processSettlementActionAtomic(room.id, {
+        action: "pay_deposit",
+        userId: "juno_l",
+      })
+    )
+  );
+  assert.equal(
+    dupAttempts.filter((r) => r.status === "fulfilled").length,
+    0
+  );
+  for (const r of dupAttempts) {
+    assert.equal(r.reason.code, "ALREADY_PAID");
+    assert.equal(r.reason.statusCode, 409);
+  }
+
+  // 예치 진행 중 트랙 변경·모집 재개 차단 -> 409 SETTLEMENT_LOCKED
+  await assert.rejects(
+    () =>
+      repo.processSettlementActionAtomic(room.id, {
+        action: "select_mode",
+        userId: "host_l",
+        mode: "VIRTUAL_CARD",
+      }),
+    (err) => err.code === "SETTLEMENT_LOCKED" && err.statusCode === 409
+  );
+});
+
+test("불변식 ③(이탈 롤백 & 하드락): 예치 중 이탈 시 전원 100% 자동 환불, 전원 완료 후 임의 퇴장 잠금 및 운행취소 환불", async () => {
+  repo.resetForTesting(false);
+  const room = await repo.createRoom({
+    direction: "toCampus",
+    origin: "한대앞역 2번 출구",
+    destination: "셔틀콕",
+    departureTime: "09:00",
+    memo: "이탈 환불 롤백 테스트",
+    maxCapacity: 3,
+    estimatedFare: 6000,
+    host: { userId: "host_c", nickname: "방장", trustScore: 44 },
+  });
+  await repo.joinRoomAtomic(room.id, { userId: "jiwoo_c", nickname: "지우", trustScore: 41 });
+  await repo.joinRoomAtomic(room.id, { userId: "juno_c", nickname: "준오", trustScore: 40 });
+
+  // 준오가 2,400원 예치한 상태에서 미예치자(지우) 퇴장(C2) -> 준오 2,400원 100% 자동 환불 + IDLE + RECRUITING
+  await repo.processSettlementActionAtomic(room.id, {
+    action: "pay_deposit",
+    userId: "juno_c",
+  });
+  const leaveC2 = await repo.leaveRoomAtomic(room.id, "jiwoo_c");
+  assert.equal(leaveC2.refundedCount, 1);
+  assert.equal(leaveC2.refundedAmount, 2400);
+  assert.equal(leaveC2.room.status, "RECRUITING");
+  assert.equal(leaveC2.room.settlement.stage, "IDLE");
+  assert.equal(leaveC2.room.settlement.collectedEscrowAmount, 0);
+  assert.equal(leaveC2.room.settlement.deposits[0].status, "REFUNDED");
+
+  // 다시 성태 합류 -> 3/3명 MATCHED -> 준오·성태 전원 예치 완료 -> HOST_ESCROW_READY (4,800원 보관)
+  await repo.joinRoomAtomic(room.id, { userId: "seongtae_c", nickname: "성태", trustScore: 42 });
+  await repo.processSettlementActionAtomic(room.id, { action: "pay_deposit", userId: "juno_c" });
+  const ready = await repo.processSettlementActionAtomic(room.id, {
+    action: "pay_deposit",
+    userId: "seongtae_c",
+  });
+  assert.equal(ready.settlement.stage, "HOST_ESCROW_READY");
+  assert.equal(ready.settlement.collectedEscrowAmount, 4800);
+
+  // C5 & C6: 전원 예치 완료 후 동승자·방장 모두 임의 퇴장 차단 -> 409 SETTLEMENT_LOCKED!
+  await assert.rejects(
+    () => repo.leaveRoomAtomic(room.id, "juno_c"),
+    (err) => err.code === "SETTLEMENT_LOCKED" && err.statusCode === 409
+  );
+  await assert.rejects(
+    () => repo.leaveRoomAtomic(room.id, "host_c"),
+    (err) => err.code === "SETTLEMENT_LOCKED" && err.statusCode === 409
+  );
+
+  // 방장이 탑승 전 '운행 취소 · 전원 환불(cancel_settlement)' 실행 -> 전원 100% REFUNDED + IDLE 복귀
+  const cancelled = await repo.processSettlementActionAtomic(room.id, {
+    action: "cancel_settlement",
+    userId: "host_c",
+    reopenRecruiting: false,
+  });
+  assert.equal(cancelled.settlement.stage, "IDLE");
+  assert.equal(cancelled.settlement.collectedEscrowAmount, 0);
+  assert.equal(
+    cancelled.settlement.deposits.filter((d) => d.status === "REFUNDED").length,
+    3
+  );
+});
+
+test("불변식 ④(이상 고액 차단 & 0원 오차) & 불변식 ⑤(비데모 모드 시연 액션 403 서버 차단)", async () => {
+  repo.resetForTesting(false);
+  const room = await repo.createRoom({
+    direction: "toStation",
+    origin: "셔틀콕",
+    destination: "한대앞역",
+    departureTime: "23:10",
+    memo: "고액·데모격리 테스트",
+    maxCapacity: 3,
+    estimatedFare: 6000,
+    host: { userId: "host_d", nickname: "방장", trustScore: 44 },
+  });
+  await repo.joinRoomAtomic(room.id, { userId: "p1_d", nickname: "동승1", trustScore: 39 });
+  await repo.joinRoomAtomic(room.id, { userId: "p2_d", nickname: "동승2", trustScore: 40 });
+
+  // E2: NEXT_PUBLIC_DEMO_MODE="false"일 때 시연 전용 액션은 서버에서 403 FORBIDDEN 차단
+  const prevDemoEnv = process.env.NEXT_PUBLIC_DEMO_MODE;
+  process.env.NEXT_PUBLIC_DEMO_MODE = "false";
+  try {
+    await assert.rejects(
+      () =>
+        repo.processSettlementActionAtomic(room.id, {
+          action: "demo_complete_all_deposits",
+          userId: "host_d",
+        }),
+      (err) => err.code === "FORBIDDEN" && err.statusCode === 403
+    );
+    await assert.rejects(
+      () =>
+        repo.processSettlementActionAtomic(room.id, {
+          action: "reset_demo",
+          userId: "host_d",
+        }),
+      (err) => err.code === "FORBIDDEN" && err.statusCode === 403
+    );
+  } finally {
+    if (prevDemoEnv === undefined) {
+      delete process.env.NEXT_PUBLIC_DEMO_MODE;
+    } else {
+      process.env.NEXT_PUBLIC_DEMO_MODE = prevDemoEnv;
+    }
+  }
+
+  // 정상 예치 완료
+  await repo.processSettlementActionAtomic(room.id, { action: "pay_deposit", userId: "p1_d" });
+  await repo.processSettlementActionAtomic(room.id, { action: "pay_deposit", userId: "p2_d" });
+
+  // D4: 예상 6,000원 구간에 200% 초과(15,000원) 영수증 제출 시 400 차단
+  await assert.rejects(
+    () =>
+      repo.processSettlementActionAtomic(room.id, {
+        action: "submit_ocr_receipt",
+        userId: "host_d",
+        actualFare: 15000,
+        ocrScenarioLabel: "이상 고액 테스트",
+      }),
+    (err) => err.code === "VALIDATION_ERROR" && err.statusCode === 400
+  );
+
+  // D1: 5,500원 ÷ 3명 = 동승자 1,833원 × 2 + 방장 1,834원 = 5,500원 (1원 오차 없음)
+  const settled = await repo.processSettlementActionAtomic(room.id, {
+    action: "submit_ocr_receipt",
+    userId: "host_d",
+    actualFare: 5500,
+    ocrScenarioLabel: "무오차 정산 검증",
+  });
+  assert.equal(settled.settlement.actualPerPerson, 1833);
+  assert.equal(settled.settlement.hostNetShare, 1834);
+  assert.equal(settled.settlement.hostPayoutAmount, 3666);
+  assert.equal(settled.settlement.hostNetShare + settled.settlement.hostPayoutAmount, 5500);
+
+  // D5: 이미 정산 완료 후 OCR 중복 제출 -> 409 차단
+  await assert.rejects(
+    () =>
+      repo.processSettlementActionAtomic(room.id, {
+        action: "submit_ocr_receipt",
+        userId: "host_d",
+        actualFare: 5500,
+        ocrScenarioLabel: "중복 제출 시도",
+      }),
+    (err) => err.statusCode === 409
   );
 });

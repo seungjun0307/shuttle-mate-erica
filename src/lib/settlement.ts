@@ -1,19 +1,12 @@
 /**
- * 셔틀메이트 ERICA — 에스크로 투트랙 정산 엔진
+ * 셔틀메이트 ERICA — 무결점 에스크로 투트랙 정산 엔진 (원장 기반 · 복식부기 0원 오차)
  *
- * [트랙 1 · HOST_CARD_ESCROW (기본·추천)]
- * - 카카오 T 등 본인 명의 카드 전용 앱 및 웹앱 NFC 제약 환경에 최적화
- * - 동승자만 120% 안심 예치(방장 이중 결제 부담 제거, 선결제 0원)
- * - 방장 본인카드 결제 → 하차 후 영수증 OCR 제출 → 동승자 실요금 합계 방장 계좌 즉시 자동 입금 + 동승자 차액 환급
- * - 24시간 내 영수증 미제출 시 동승자 예치금 100% 자동 환불 보호 정책
- *
- * [트랙 2 · VIRTUAL_CARD (선택)]
- * - 우버·타다 등 카드번호 입력 가능 앱 및 시연용
- * - 방장 포함 전원 120% 예치 → 4000-00 시연 프리픽스 1회용 가상카드 발급 → 영수증 OCR → 전원 차액 환급
- *
- * [보안 및 시연 원칙]
- * - 실제 카드사 PG 연동이나 실명·실제 카드번호·실제 계좌번호를 수집/저장하지 않습니다.
- * - 여객자동차 운수사업법 준수: 플랫폼 중개 수수료는 항상 0원이며, 실요금을 인원수로 균등 1/N 분담합니다.
+ * [5대 핀테크 불변식]
+ * 1. Lock-Before-Pay: 모집 마감(MATCHED) 전에는 예치 불가, 마감 후 신규 입장 불가
+ * 2. Ledger as Source of Truth: 예치 보관액은 개별 원장(deposits[])의 HELD 합계로만 집계
+ * 3. Clean Rollback / Hard Lock: 예치 중 이탈 시 전원 100% 자동 환불, 전원 예치 완료 후 임의 퇴장 잠금
+ * 4. Zero-Won Discrepancy: 동승자 floor(실요금/N) + 방장 잔여분 흡수 -> 합계 === 실요금 (0원 오차)
+ * 5. Demo Isolation: 실사용 UI와 시연 단축 버튼 분리 + 비데모 모드 서버 차단
  */
 
 export type SettlementMode = "HOST_CARD_ESCROW" | "VIRTUAL_CARD";
@@ -25,21 +18,40 @@ export type SettlementStage =
   | "VIRTUAL_CARD_ISSUED"
   | "SETTLED";
 
+export type DepositStatus = "HELD" | "REFUNDED" | "SETTLED";
+
+export interface DepositLedgerEntryDTO {
+  id: string;
+  userId: string;
+  nickname: string;
+  amount: number;
+  status: DepositStatus;
+  note: string;
+  createdAt: string; // ISO-8601
+  updatedAt: string; // ISO-8601
+}
+
 export interface RoomSettlementDTO {
   mode: SettlementMode;
   stage: SettlementStage;
+  lockedMemberCount: number;
+  requiredPayerIds: string[];
   paidUserIds: string[];
+  deposits: DepositLedgerEntryDTO[];
   preDepositTotal: number;
   preDepositPerPerson: number;
+  collectedEscrowAmount: number;
   virtualCardLast4: string | null;
   virtualCardLimit: number;
   hostPayoutAccountMasked: string | null;
   hostPayoutAmount: number;
+  hostNetShare: number;
   actualFare: number | null;
   actualPerPerson: number | null;
   refundPerPerson: number;
   extraChargePerPerson: number;
   ocrScenarioLabel: string | null;
+  lastEventNotice: string | null;
   settledAt: string | null;
   updatedAt: string;
 }
@@ -54,6 +66,7 @@ export interface SettlementCalculation {
   escrowCollectedTotal: number;
   actualFare: number;
   actualPerPerson: number;
+  hostNetShare: number;
   hostPayoutAmount: number;
   refundPerPerson: number;
   extraChargePerPerson: number;
@@ -85,6 +98,7 @@ export interface ReceiptOcrPreset {
 }
 
 export const DEPOSIT_BUFFER_RATIO = 1.2;
+export const MAX_ABNORMAL_FARE_RATIO = 2.0; // 예상 요금 200% 초과 영수증 이상 탐지 차단
 export const MAX_RECEIPT_FILE_BYTES = 5 * 1024 * 1024; // 5MB
 export const ALLOWED_RECEIPT_MIME_TYPES = [
   "image/jpeg",
@@ -113,39 +127,61 @@ export function calculatePreDeposit(
 }
 
 /**
- * 하차 후 영수증 실결제액 기준으로 1/N 최종 정산(방장 계좌 자동 입금 · 동승자 차액 환급 · 초과 후불 승인)을 계산합니다.
+ * 개별 결제 원장(deposits)에서 현재 보관 중(HELD) 또는 정산 완료(SETTLED) 금액 합계를 정확히 계산합니다.
+ */
+export function sumActiveEscrowDeposits(
+  deposits: ReadonlyArray<Pick<DepositLedgerEntryDTO, "amount" | "status">>
+): number {
+  return deposits.reduce((sum, entry) => {
+    if (entry.status === "HELD" || entry.status === "SETTLED") {
+      return sum + entry.amount;
+    }
+    return sum;
+  }, 0);
+}
+
+/**
+ * 하차 후 영수증 실결제액 기준으로 1원 오차 없는 복식부기 1/N 최종 정산을 계산합니다.
+ * - 동승자 1인 부담금: Math.floor(actualFare / N)
+ * - 방장 실부담금: actualFare - actualPerPerson * (N - 1)  (1~3원 잔여분 투명 흡수)
+ * - 불변식: hostNetShare + actualPerPerson * passengerCount === actualFare
  */
 export function calculateFinalSettlement(params: {
   estimatedFare: number;
   memberCount: number;
   actualFare: number;
   mode?: SettlementMode;
+  lockedPerPersonDeposit?: number;
 }): SettlementCalculation {
   const mode: SettlementMode = params.mode ?? "HOST_CARD_ESCROW";
   const safeCount = Math.max(1, Math.floor(params.memberCount));
   const passengerCount = Math.max(0, safeCount - 1);
-  const { preDepositTotal, preDepositPerPerson } = calculatePreDeposit(
-    params.estimatedFare,
-    safeCount
-  );
+  const computedPre = calculatePreDeposit(params.estimatedFare, safeCount);
+  const preDepositPerPerson =
+    params.lockedPerPersonDeposit && params.lockedPerPersonDeposit > 0
+      ? params.lockedPerPersonDeposit
+      : computedPre.preDepositPerPerson;
+  const preDepositTotal = computedPre.preDepositTotal;
 
   const escrowCollectedTotal =
     mode === "HOST_CARD_ESCROW"
       ? preDepositPerPerson * passengerCount
-      : preDepositTotal;
+      : preDepositPerPerson * safeCount;
 
   const actualFare = Math.max(0, Math.round(params.actualFare));
-  const actualPerPerson = Math.round(actualFare / safeCount);
+  const actualPerPerson = Math.floor(actualFare / safeCount);
   const hostPayoutAmount =
     mode === "HOST_CARD_ESCROW" ? actualPerPerson * passengerCount : 0;
+  const hostNetShare = actualFare - actualPerPerson * passengerCount;
 
   const deltaPerPerson = preDepositPerPerson - actualPerPerson;
   const refundPerPerson = deltaPerPerson > 0 ? deltaPerPerson : 0;
   const extraChargePerPerson =
     deltaPerPerson < 0 ? Math.abs(deltaPerPerson) : 0;
-  const exceededDeposit = actualFare > preDepositTotal;
+  const exceededDeposit =
+    actualFare > preDepositTotal || actualPerPerson > preDepositPerPerson;
   const emergencyReserveUsed = exceededDeposit
-    ? actualFare - preDepositTotal
+    ? Math.max(0, actualFare - preDepositTotal)
     : 0;
 
   return {
@@ -158,6 +194,7 @@ export function calculateFinalSettlement(params: {
     escrowCollectedTotal,
     actualFare,
     actualPerPerson,
+    hostNetShare,
     hostPayoutAmount,
     refundPerPerson,
     extraChargePerPerson,

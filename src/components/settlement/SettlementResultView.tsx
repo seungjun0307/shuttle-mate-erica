@@ -61,15 +61,23 @@ export function SettlementResultView({
   );
 
   const isHostEscrow = settlement.mode === "HOST_CARD_ESCROW";
+  const isDemoMode = process.env.NEXT_PUBLIC_DEMO_MODE !== "false";
   const isOverflow = settlement.extraChargePerPerson > 0;
-  const passengerCount = Math.max(0, room.members.length - 1);
+  const lockedCount =
+    settlement.lockedMemberCount >= 2
+      ? settlement.lockedMemberCount
+      : Math.max(1, room.members.length);
+  const passengerCount = Math.max(0, lockedCount - 1);
   const actualFare = settlement.actualFare ?? room.estimatedFare;
   const actualPerPerson =
-    settlement.actualPerPerson ??
-    Math.round(actualFare / Math.max(1, room.members.length));
+    settlement.actualPerPerson ?? Math.floor(actualFare / lockedCount);
   const hostPayoutAmount =
     settlement.hostPayoutAmount ||
     (isHostEscrow ? actualPerPerson * passengerCount : 0);
+  const hostNetShare =
+    settlement.hostNetShare > 0
+      ? settlement.hostNetShare
+      : actualFare - actualPerPerson * passengerCount;
   const settledTime = settlement.settledAt
     ? getKstClock(new Date(settlement.settledAt)).formattedTime
     : getKstClock().formattedTime;
@@ -228,15 +236,17 @@ export function SettlementResultView({
             </div>
           </div>
 
-          <button
-            type="button"
-            disabled={resetting}
-            onClick={() => void onResetDemo()}
-            className="inline-flex items-center gap-1 rounded-xl border border-sand-300 bg-white px-3 py-1.5 text-[11px] font-semibold text-ink-700 shadow-xs transition hover:bg-sand-50 active:scale-[0.98] disabled:opacity-50"
-          >
-            <RotateCcw className="h-3 w-3" />
-            <span>시연 초기화</span>
-          </button>
+          {isDemoMode && (
+            <button
+              type="button"
+              disabled={resetting}
+              onClick={() => void onResetDemo()}
+              className="inline-flex items-center gap-1 rounded-xl border border-sand-300 bg-white px-3 py-1.5 text-[11px] font-semibold text-ink-700 shadow-xs transition hover:bg-sand-50 active:scale-[0.98] disabled:opacity-50"
+            >
+              <RotateCcw className="h-3 w-3" />
+              <span>시연 초기화</span>
+            </button>
+          )}
         </div>
 
         {/* 3열 정산 수치 비교 */}
@@ -465,7 +475,7 @@ export function SettlementResultView({
             {room.members.map((member) => {
               const isMe = member.userId === currentUserId;
               const isMemberHost = member.role === "HOST";
-              const hostNetShare = Math.max(0, actualFare - hostPayoutAmount);
+              const myExactShare = isMemberHost ? hostNetShare : actualPerPerson;
 
               return (
                 <div
@@ -501,7 +511,7 @@ export function SettlementResultView({
                     {isHostEscrow && isMemberHost ? (
                       <>
                         <span className="font-bold text-ink-900">
-                          {hostNetShare.toLocaleString("ko-KR")}원
+                          {myExactShare.toLocaleString("ko-KR")}원
                         </span>
                         <span className="ml-1.5 text-[10px] font-semibold text-accent-blue">
                           (+{hostPayoutAmount.toLocaleString("ko-KR")}원 입금)
@@ -510,7 +520,7 @@ export function SettlementResultView({
                     ) : (
                       <>
                         <span className="font-bold text-ink-900">
-                          {actualPerPerson.toLocaleString("ko-KR")}원
+                          {myExactShare.toLocaleString("ko-KR")}원
                         </span>
                         <span
                           className={cn(

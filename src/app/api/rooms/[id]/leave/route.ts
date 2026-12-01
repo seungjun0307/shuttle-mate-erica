@@ -27,6 +27,8 @@ export async function POST(request: Request, { params }: RouteParams) {
       room: result.room,
       promotedHostId: result.promotedHostId,
       cancelled: result.cancelled,
+      refundedCount: result.refundedCount,
+      refundedAmount: result.refundedAmount,
     });
   } catch (error) {
     return jsonError(error);

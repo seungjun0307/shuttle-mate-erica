@@ -64,7 +64,7 @@ flowchart LR
 ├── prisma/schema.prisma                  # MongoDB Atlas 데이터 모델 (Room, Embedded Member/Message/Settlement)
 ├── scripts/
 │   ├── test-shuttle.mjs                  # 셔틀 시간표·카운트다운 단위 테스트 (8건)
-│   └── test-concurrency.mjs              # 동시성·보안·투트랙 정산·매너 평가·Rate Limit 통합 테스트 (12건)
+│   └── test-concurrency.mjs              # 동시성·보안·핀테크 FSM·원장 롤백·매너 평가·Rate Limit 테스트 (16건)
 ├── src/
 │   ├── app/
 │   │   ├── api/                          # REST Route Handlers (/health, /rooms/*)
@@ -109,7 +109,7 @@ npm run dev
 
 ### 6.3 테스트 및 품질 검증
 ```bash
-npm test            # 셔틀 로직(8건) + 동시성·보안·투트랙 정산·매너 평가·Rate Limit(12건) 총 20건 테스트
+npm test            # 셔틀 로직(8건) + 동시성·보안·핀테크 FSM·원장 롤백·매너 평가(16건) 총 24건 테스트
 npm run lint        # ESLint 정적 분석
 npm run typecheck   # TypeScript Strict 타입 검사
 npm run build       # 프로덕션 빌드 검증

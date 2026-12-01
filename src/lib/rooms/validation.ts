@@ -169,6 +169,19 @@ export const createReviewSchema = z
 export const settlementActionSchema = z.discriminatedUnion("action", [
   z
     .object({
+      action: z.literal("lock_room"),
+      userId: userIdSchema,
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal("reopen_room"),
+      userId: userIdSchema,
+      nextMaxCapacity: z.number().int().min(2).max(4).optional(),
+    })
+    .strict(),
+  z
+    .object({
       action: z.literal("select_mode"),
       userId: userIdSchema,
       mode: settlementModeSchema,
@@ -178,6 +191,13 @@ export const settlementActionSchema = z.discriminatedUnion("action", [
     .object({
       action: z.literal("pay_deposit"),
       userId: userIdSchema,
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal("cancel_settlement"),
+      userId: userIdSchema,
+      reopenRecruiting: z.boolean().optional().default(false),
     })
     .strict(),
   z

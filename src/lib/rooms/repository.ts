@@ -6,6 +6,10 @@ import {
   calculatePreDeposit,
   generateMockHostPayoutAccount,
   generateMockVirtualCard,
+  MAX_ABNORMAL_FARE_RATIO,
+  sumActiveEscrowDeposits,
+  type DepositLedgerEntryDTO,
+  type DepositStatus,
   type RoomSettlementDTO,
   type SettlementMode,
   type SettlementStage,
@@ -67,8 +71,83 @@ export interface RoomRepository {
 
 const OBJECT_ID_PATTERN = /^[a-fA-F0-9]{24}$/;
 
+const HARD_LOCKED_STAGES: ReadonlySet<SettlementStage> =
+  new Set<SettlementStage>([
+    "HOST_ESCROW_READY",
+    "VIRTUAL_CARD_ISSUED",
+    "SETTLED",
+  ]);
+
+function isDemoModeAllowed(): boolean {
+  return process.env.NEXT_PUBLIC_DEMO_MODE !== "false";
+}
+
+function computeRequiredPayerIds(
+  room: Pick<RoomDTO, "hostId" | "members">,
+  mode: SettlementMode
+): string[] {
+  if (mode === "HOST_CARD_ESCROW") {
+    return room.members
+      .filter((m) => m.userId !== room.hostId)
+      .map((m) => m.userId);
+  }
+  return room.members.map((m) => m.userId);
+}
+
+function getHeldDeposits(
+  deposits: ReadonlyArray<DepositLedgerEntryDTO>
+): DepositLedgerEntryDTO[] {
+  return deposits.filter((d) => d.status === "HELD");
+}
+
+function createSystemMessage(content: string, nowIso: string): RoomMessageDTO {
+  return {
+    id: `sys-${crypto.randomBytes(5).toString("hex")}`,
+    userId: "system",
+    nickname: "안심정산 알림",
+    content,
+    createdAt: nowIso,
+  };
+}
+
 /**
- * MongoDB·로컬 리포지토리가 공통으로 사용하는 순수 정산 상태 전이 엔진 (에스크로 투트랙 지원)
+ * 예치 진행 중 이탈 또는 방장 취소 시, 현재 HELD 상태인 모든 원장을 100% REFUNDED로 안전하게 롤백합니다.
+ */
+function refundAllHeldDeposits(
+  existingDeposits: ReadonlyArray<DepositLedgerEntryDTO>,
+  reasonNote: string,
+  nowIso: string
+): {
+  nextDeposits: DepositLedgerEntryDTO[];
+  refundedCount: number;
+  refundedAmount: number;
+} {
+  let refundedCount = 0;
+  let refundedAmount = 0;
+
+  const nextDeposits = existingDeposits.map((entry) => {
+    if (entry.status === "HELD") {
+      refundedCount += 1;
+      refundedAmount += entry.amount;
+      return {
+        ...entry,
+        status: "REFUNDED" as const,
+        note: reasonNote,
+        updatedAt: nowIso,
+      };
+    }
+    return { ...entry };
+  });
+
+  return {
+    nextDeposits: nextDeposits.slice(-30),
+    refundedCount,
+    refundedAmount,
+  };
+}
+
+/**
+ * MongoDB·로컬 리포지토리가 공통으로 사용하는 무결점 에스크로 투트랙 FSM 전이 엔진
  */
 function computeNextSettlementTransition(
   room: RoomDTO,
@@ -76,8 +155,10 @@ function computeNextSettlementTransition(
 ): {
   nextSettlement: RoomSettlementDTO | null;
   nextStatus: RoomStatus;
+  nextMaxCapacity: number;
   nextTotalFare: number | null;
   clearReviews: boolean;
+  systemMessage: RoomMessageDTO | null;
 } {
   const isMember = room.members.some((m) => m.userId === input.userId);
   if (!isMember) {
@@ -89,27 +170,199 @@ function computeNextSettlementTransition(
   }
 
   const nowIso = new Date().toISOString();
-  const memberCount = Math.max(1, room.members.length);
-  const { preDepositTotal, preDepositPerPerson } = calculatePreDeposit(
-    room.estimatedFare,
-    memberCount
-  );
   const currentMode: SettlementMode =
     room.settlement?.mode ?? "HOST_CARD_ESCROW";
+  const currentStage: SettlementStage = room.settlement?.stage ?? "IDLE";
+  const existingDeposits = room.settlement?.deposits ?? [];
+  const heldDeposits = getHeldDeposits(existingDeposits);
   const maskedAccount =
     room.settlement?.hostPayoutAccountMasked ??
     generateMockHostPayoutAccount(room.id);
 
+  // 0) 시연 전용 액션 서버 레벨 격리 (불변식 ⑤)
+  if (
+    (input.action === "demo_complete_all_deposits" ||
+      input.action === "reset_demo") &&
+    !isDemoModeAllowed()
+  ) {
+    throw new RoomDomainError(
+      "FORBIDDEN",
+      "프로덕션 모드에서는 시연 전용 액션을 사용할 수 없습니다.",
+      403
+    );
+  }
+
+  // 1) 시연 초기화
   if (input.action === "reset_demo") {
     return {
       nextSettlement: null,
       nextStatus:
         room.currentCount >= room.maxCapacity ? "MATCHED" : "RECRUITING",
+      nextMaxCapacity: room.maxCapacity,
       nextTotalFare: null,
       clearReviews: true,
+      systemMessage: null,
     };
   }
 
+  // 2) 조기 마감 / 인원 확정 (lock_room — 2명 이상이면 언제든 모집 마감 & 정산 시작)
+  if (input.action === "lock_room") {
+    if (room.hostId !== input.userId) {
+      throw new RoomDomainError(
+        "FORBIDDEN",
+        "모집 마감(인원 확정)은 방장만 진행할 수 있습니다.",
+        403
+      );
+    }
+
+    if (room.status === "MATCHED") {
+      // 동시성(A6): 이미 만석/마감 완료된 경우 안전하게 멱등 반환
+      return {
+        nextSettlement: room.settlement,
+        nextStatus: "MATCHED",
+        nextMaxCapacity: room.maxCapacity,
+        nextTotalFare: room.totalFare,
+        clearReviews: false,
+        systemMessage: null,
+      };
+    }
+
+    if (room.status !== "RECRUITING") {
+      throw new RoomDomainError(
+        "ROOM_NOT_RECRUITING",
+        "현재 모집 중인 택시팟만 마감할 수 있습니다.",
+        409
+      );
+    }
+
+    if (room.members.length < 2) {
+      throw new RoomDomainError(
+        "ROOM_NOT_RECRUITING",
+        "최소 2명 이상 모여야 모집을 마감하고 1/N 정산을 시작할 수 있습니다.",
+        409
+      );
+    }
+
+    const lockedCount = room.members.length;
+    const { preDepositTotal, preDepositPerPerson } = calculatePreDeposit(
+      room.estimatedFare,
+      lockedCount
+    );
+    const requiredPayerIds = computeRequiredPayerIds(room, currentMode);
+    const notice = `현재 ${lockedCount}명으로 모집이 마감되었습니다. 추가 입장이 잠기며 120% 안심 예치를 시작할 수 있습니다.`;
+
+    return {
+      nextSettlement: {
+        mode: currentMode,
+        stage: "IDLE",
+        lockedMemberCount: lockedCount,
+        requiredPayerIds,
+        paidUserIds: [],
+        deposits: existingDeposits,
+        preDepositTotal,
+        preDepositPerPerson,
+        collectedEscrowAmount: 0,
+        virtualCardLast4: null,
+        virtualCardLimit:
+          currentMode === "VIRTUAL_CARD" ? preDepositTotal : 0,
+        hostPayoutAccountMasked:
+          currentMode === "HOST_CARD_ESCROW" ? maskedAccount : null,
+        hostPayoutAmount: 0,
+        hostNetShare: 0,
+        actualFare: null,
+        actualPerPerson: null,
+        refundPerPerson: 0,
+        extraChargePerPerson: 0,
+        ocrScenarioLabel: null,
+        lastEventNotice: notice,
+        settledAt: null,
+        updatedAt: nowIso,
+      },
+      nextStatus: "MATCHED",
+      nextMaxCapacity: lockedCount,
+      nextTotalFare: room.totalFare,
+      clearReviews: false,
+      systemMessage: createSystemMessage(notice, nowIso),
+    };
+  }
+
+  // 3) 모집 다시 열기 (reopen_room — 예치자 0명일 때만 허용)
+  if (input.action === "reopen_room") {
+    if (room.hostId !== input.userId) {
+      throw new RoomDomainError(
+        "FORBIDDEN",
+        "추가 모집 재개는 방장만 진행할 수 있습니다.",
+        403
+      );
+    }
+
+    if (room.status !== "MATCHED") {
+      throw new RoomDomainError(
+        "ROOM_NOT_RECRUITING",
+        "모집이 마감된 상태에서만 추가 모집을 다시 열 수 있습니다.",
+        409
+      );
+    }
+
+    if (currentStage !== "IDLE" || heldDeposits.length > 0) {
+      throw new RoomDomainError(
+        "SETTLEMENT_LOCKED",
+        "예치 결제가 시작된 이후에는 모집을 다시 열 수 없습니다. 먼저 예치를 취소·환불해 주세요.",
+        409
+      );
+    }
+
+    if (room.members.length >= 4) {
+      throw new RoomDomainError(
+        "ROOM_FULL",
+        "이미 택시 최대 정원(4명)이 가득 차 있어 추가 모집을 열 수 없습니다.",
+        409
+      );
+    }
+
+    const nextMaxCapacity = Math.min(
+      4,
+      Math.max(room.members.length + 1, input.nextMaxCapacity ?? 4)
+    );
+    const notice = `방장이 추가 모집을 다시 열었습니다. (정원 ${room.members.length}/${nextMaxCapacity}명)`;
+
+    return {
+      nextSettlement:
+        existingDeposits.length > 0
+          ? {
+              mode: currentMode,
+              stage: "IDLE",
+              lockedMemberCount: 0,
+              requiredPayerIds: [],
+              paidUserIds: [],
+              deposits: existingDeposits,
+              preDepositTotal: 0,
+              preDepositPerPerson: 0,
+              collectedEscrowAmount: 0,
+              virtualCardLast4: null,
+              virtualCardLimit: 0,
+              hostPayoutAccountMasked: null,
+              hostPayoutAmount: 0,
+              hostNetShare: 0,
+              actualFare: null,
+              actualPerPerson: null,
+              refundPerPerson: 0,
+              extraChargePerPerson: 0,
+              ocrScenarioLabel: null,
+              lastEventNotice: notice,
+              settledAt: null,
+              updatedAt: nowIso,
+            }
+          : null,
+      nextStatus: "RECRUITING",
+      nextMaxCapacity,
+      nextTotalFare: null,
+      clearReviews: false,
+      systemMessage: createSystemMessage(notice, nowIso),
+    };
+  }
+
+  // 4) 정산 트랙 선택 (select_mode — MATCHED + IDLE + 방장 전용)
   if (input.action === "select_mode") {
     if (room.hostId !== input.userId) {
       throw new RoomDomainError(
@@ -119,47 +372,171 @@ function computeNextSettlementTransition(
       );
     }
 
-    const currentStage = room.settlement?.stage ?? "IDLE";
-    const paidCount = room.settlement?.paidUserIds.length ?? 0;
-    if (currentStage !== "IDLE" || paidCount > 0) {
+    if (room.status !== "MATCHED") {
       throw new RoomDomainError(
-        "ROOM_NOT_RECRUITING",
-        "예치 결제가 시작된 이후에는 정산 방식을 변경할 수 없습니다.",
+        "ROOM_NOT_LOCKED",
+        "먼저 모집을 마감(인원 확정)한 뒤 정산 방식을 선택할 수 있습니다.",
         409
       );
     }
+
+    if (currentStage !== "IDLE" || heldDeposits.length > 0) {
+      throw new RoomDomainError(
+        "SETTLEMENT_LOCKED",
+        "예치 결제가 시작된 이후에는 정산 방식을 변경할 수 없습니다. 변경하려면 먼저 예치를 취소·환불해 주세요.",
+        409
+      );
+    }
+
+    const lockedCount = room.members.length;
+    const { preDepositTotal, preDepositPerPerson } = calculatePreDeposit(
+      room.estimatedFare,
+      lockedCount
+    );
+    const requiredPayerIds = computeRequiredPayerIds(room, input.mode);
 
     return {
       nextSettlement: {
         mode: input.mode,
         stage: "IDLE",
+        lockedMemberCount: lockedCount,
+        requiredPayerIds,
         paidUserIds: [],
+        deposits: existingDeposits,
         preDepositTotal,
         preDepositPerPerson,
+        collectedEscrowAmount: 0,
         virtualCardLast4: null,
-        virtualCardLimit: input.mode === "VIRTUAL_CARD" ? preDepositTotal : 0,
+        virtualCardLimit:
+          input.mode === "VIRTUAL_CARD" ? preDepositTotal : 0,
         hostPayoutAccountMasked:
           input.mode === "HOST_CARD_ESCROW" ? maskedAccount : null,
         hostPayoutAmount: 0,
+        hostNetShare: 0,
         actualFare: null,
         actualPerPerson: null,
         refundPerPerson: 0,
         extraChargePerPerson: 0,
         ocrScenarioLabel: null,
+        lastEventNotice:
+          input.mode === "HOST_CARD_ESCROW"
+            ? "트랙 1(방장 본인카드 · 계좌 자동정산) 모드가 선택되었습니다."
+            : "트랙 2(1회용 가상카드 발급) 모드가 선택되었습니다.",
         settledAt: null,
         updatedAt: nowIso,
       },
       nextStatus: room.status,
+      nextMaxCapacity: room.maxCapacity,
       nextTotalFare: room.totalFare,
       clearReviews: false,
+      systemMessage: null,
     };
   }
 
-  if (input.action === "pay_deposit") {
-    if (room.settlement?.stage === "SETTLED") {
+  // 5) 예치 / 운행 취소 & 전원 100% 원장 환불 (cancel_settlement — 방장 전용)
+  if (input.action === "cancel_settlement") {
+    if (room.hostId !== input.userId) {
+      throw new RoomDomainError(
+        "FORBIDDEN",
+        "예치·운행 취소 및 전원 환불은 방장만 실행할 수 있습니다.",
+        403
+      );
+    }
+
+    if (currentStage === "SETTLED") {
+      throw new RoomDomainError(
+        "SETTLEMENT_LOCKED",
+        "이미 최종 정산이 완료된 운행은 취소할 수 없습니다.",
+        409
+      );
+    }
+
+    if (currentStage === "IDLE" && heldDeposits.length === 0) {
       throw new RoomDomainError(
         "ROOM_NOT_RECRUITING",
-        "이미 최종 정산이 완료된 택시팟입니다.",
+        "현재 환불할 보관 예치금이 없습니다.",
+        409
+      );
+    }
+
+    const { nextDeposits, refundedCount, refundedAmount } =
+      refundAllHeldDeposits(
+        existingDeposits,
+        "방장 운행/예치 취소 · 100% 전액 자동 환불",
+        nowIso
+      );
+
+    const canReopen = input.reopenRecruiting && room.members.length < 4;
+    const nextStatus: RoomStatus = canReopen ? "RECRUITING" : "MATCHED";
+    const nextMaxCapacity = canReopen
+      ? Math.min(4, Math.max(room.maxCapacity, room.members.length + 1))
+      : room.maxCapacity;
+
+    const notice =
+      refundedCount > 0
+        ? `방장이 예치·운행을 취소하여 보관 중이던 예치금 ${refundedCount}건(총 ${refundedAmount.toLocaleString("ko-KR")}원)이 100% 자동 환불되었습니다.${canReopen ? " 추가 모집이 다시 열렸습니다." : ""}`
+        : "예치 단계가 초기화되었습니다.";
+
+    const lockedCount = canReopen ? 0 : room.members.length;
+    const { preDepositTotal, preDepositPerPerson } = calculatePreDeposit(
+      room.estimatedFare,
+      Math.max(1, room.members.length)
+    );
+
+    return {
+      nextSettlement: {
+        mode: currentMode,
+        stage: "IDLE",
+        lockedMemberCount: lockedCount,
+        requiredPayerIds: canReopen
+          ? []
+          : computeRequiredPayerIds(room, currentMode),
+        paidUserIds: [],
+        deposits: nextDeposits,
+        preDepositTotal: canReopen ? 0 : preDepositTotal,
+        preDepositPerPerson: canReopen ? 0 : preDepositPerPerson,
+        collectedEscrowAmount: 0,
+        virtualCardLast4: null,
+        virtualCardLimit:
+          !canReopen && currentMode === "VIRTUAL_CARD" ? preDepositTotal : 0,
+        hostPayoutAccountMasked:
+          !canReopen && currentMode === "HOST_CARD_ESCROW"
+            ? maskedAccount
+            : null,
+        hostPayoutAmount: 0,
+        hostNetShare: 0,
+        actualFare: null,
+        actualPerPerson: null,
+        refundPerPerson: 0,
+        extraChargePerPerson: 0,
+        ocrScenarioLabel: null,
+        lastEventNotice: notice,
+        settledAt: null,
+        updatedAt: nowIso,
+      },
+      nextStatus,
+      nextMaxCapacity,
+      nextTotalFare: null,
+      clearReviews: false,
+      systemMessage: createSystemMessage(notice, nowIso),
+    };
+  }
+
+  // 6) 개별 120% 예치금 결제 (pay_deposit)
+  if (input.action === "pay_deposit") {
+    // 불변식 ①: Lock-Before-Pay
+    if (room.status !== "MATCHED") {
+      throw new RoomDomainError(
+        "ROOM_NOT_LOCKED",
+        "아직 모집 중인 방입니다. 만석이 되거나 방장이 「모집 마감」을 눌러 인원을 확정한 뒤 120% 예치를 진행할 수 있습니다.",
+        409
+      );
+    }
+
+    if (HARD_LOCKED_STAGES.has(currentStage)) {
+      throw new RoomDomainError(
+        "SETTLEMENT_LOCKED",
+        "이미 전원 예치가 완료되었거나 최종 정산이 종료된 택시팟입니다.",
         409
       );
     }
@@ -172,146 +549,316 @@ function computeNextSettlementTransition(
       );
     }
 
-    const existingPaid = new Set(room.settlement?.paidUserIds ?? []);
-    existingPaid.add(input.userId);
-    const paidUserIds = Array.from(existingPaid);
+    const lockedCount =
+      room.settlement?.lockedMemberCount &&
+      room.settlement.lockedMemberCount >= 2
+        ? room.settlement.lockedMemberCount
+        : room.members.length;
 
-    if (currentMode === "HOST_CARD_ESCROW") {
-      const passengers = room.members.filter((m) => m.userId !== room.hostId);
-      const allPassengersPaid =
-        passengers.length > 0 &&
-        passengers.every((m) => existingPaid.has(m.userId));
+    const requiredPayerIds =
+      room.settlement?.requiredPayerIds &&
+      room.settlement.requiredPayerIds.length > 0
+        ? room.settlement.requiredPayerIds
+        : computeRequiredPayerIds(room, currentMode);
 
-      return {
-        nextSettlement: {
-          mode: "HOST_CARD_ESCROW",
-          stage: allPassengersPaid ? "HOST_ESCROW_READY" : "DEPOSIT_COLLECTING",
-          paidUserIds,
-          preDepositTotal,
-          preDepositPerPerson,
-          virtualCardLast4: null,
-          virtualCardLimit: 0,
-          hostPayoutAccountMasked: maskedAccount,
-          hostPayoutAmount: 0,
-          actualFare: null,
-          actualPerPerson: null,
-          refundPerPerson: 0,
-          extraChargePerPerson: 0,
-          ocrScenarioLabel: null,
-          settledAt: null,
-          updatedAt: nowIso,
-        },
-        nextStatus: room.status,
-        nextTotalFare: room.totalFare,
-        clearReviews: false,
-      };
+    if (!requiredPayerIds.includes(input.userId)) {
+      throw new RoomDomainError(
+        "FORBIDDEN",
+        "이번 정산 회차의 예치 대상자가 아닙니다.",
+        403
+      );
     }
 
-    const allMembersPaid = room.members.every((m) => existingPaid.has(m.userId));
-    const canIssueCard =
-      allMembersPaid && (room.status === "MATCHED" || room.members.length >= 2);
-    const virtualCard = canIssueCard
-      ? generateMockVirtualCard(room.id, preDepositTotal)
-      : null;
-
-    return {
-      nextSettlement: {
-        mode: "VIRTUAL_CARD",
-        stage: canIssueCard ? "VIRTUAL_CARD_ISSUED" : "DEPOSIT_COLLECTING",
-        paidUserIds,
-        preDepositTotal,
-        preDepositPerPerson,
-        virtualCardLast4: virtualCard?.last4 ?? null,
-        virtualCardLimit: preDepositTotal,
-        hostPayoutAccountMasked: null,
-        hostPayoutAmount: 0,
-        actualFare: null,
-        actualPerPerson: null,
-        refundPerPerson: 0,
-        extraChargePerPerson: 0,
-        ocrScenarioLabel: null,
-        settledAt: null,
-        updatedAt: nowIso,
-      },
-      nextStatus: room.status,
-      nextTotalFare: room.totalFare,
-      clearReviews: false,
-    };
-  }
-
-  if (input.action === "demo_complete_all_deposits") {
-    if (room.settlement?.stage === "SETTLED") {
+    // 중복 예치 방지 (B5)
+    if (
+      existingDeposits.some(
+        (d) => d.userId === input.userId && d.status === "HELD"
+      )
+    ) {
       throw new RoomDomainError(
-        "ROOM_NOT_RECRUITING",
-        "이미 최종 정산이 완료된 택시팟입니다.",
+        "ALREADY_PAID",
+        "이미 120% 안심 예치를 완료했습니다.",
         409
       );
     }
 
+    const computedPre = calculatePreDeposit(room.estimatedFare, lockedCount);
+    const preDepositTotal =
+      room.settlement?.preDepositTotal && room.settlement.preDepositTotal > 0
+        ? room.settlement.preDepositTotal
+        : computedPre.preDepositTotal;
+    const preDepositPerPerson =
+      room.settlement?.preDepositPerPerson &&
+      room.settlement.preDepositPerPerson > 0
+        ? room.settlement.preDepositPerPerson
+        : computedPre.preDepositPerPerson;
+
+    const payerMember = room.members.find((m) => m.userId === input.userId);
+    const newEntry: DepositLedgerEntryDTO = {
+      id: `dep-${crypto.randomBytes(5).toString("hex")}`,
+      userId: input.userId,
+      nickname: payerMember?.nickname ?? input.userId,
+      amount: preDepositPerPerson,
+      status: "HELD",
+      note: "120% 안심 에스크로 예치",
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const nextDeposits = [...existingDeposits, newEntry].slice(-30);
+    const nextHeldIds = new Set(
+      nextDeposits.filter((d) => d.status === "HELD").map((d) => d.userId)
+    );
+    const paidUserIds = Array.from(nextHeldIds);
+    const collectedEscrowAmount = sumActiveEscrowDeposits(nextDeposits);
+
+    const allRequiredPaid =
+      requiredPayerIds.length > 0 &&
+      requiredPayerIds.every((id) => nextHeldIds.has(id));
+
     if (currentMode === "HOST_CARD_ESCROW") {
-      const passengers = room.members.filter((m) => m.userId !== room.hostId);
-      if (passengers.length === 0) {
-        throw new RoomDomainError(
-          "ROOM_NOT_RECRUITING",
-          "동승자가 1명 이상 참여해야 안심 예치를 완료할 수 있습니다. 먼저 '빈 자리 자동 채우기'를 눌러 보세요.",
-          409
-        );
-      }
+      const nextStage: SettlementStage = allRequiredPaid
+        ? "HOST_ESCROW_READY"
+        : "DEPOSIT_COLLECTING";
 
       return {
         nextSettlement: {
           mode: "HOST_CARD_ESCROW",
-          stage: "HOST_ESCROW_READY",
-          paidUserIds: passengers.map((m) => m.userId),
+          stage: nextStage,
+          lockedMemberCount: lockedCount,
+          requiredPayerIds,
+          paidUserIds,
+          deposits: nextDeposits,
           preDepositTotal,
           preDepositPerPerson,
+          collectedEscrowAmount,
           virtualCardLast4: null,
           virtualCardLimit: 0,
           hostPayoutAccountMasked: maskedAccount,
           hostPayoutAmount: 0,
+          hostNetShare: 0,
           actualFare: null,
           actualPerPerson: null,
           refundPerPerson: 0,
           extraChargePerPerson: 0,
           ocrScenarioLabel: null,
+          lastEventNotice: allRequiredPaid
+            ? `동승자 전원(${requiredPayerIds.length}명 · ${collectedEscrowAmount.toLocaleString("ko-KR")}원) 안심 예치 완료! 방장님 본인 카드로 결제해 주세요.`
+            : `${newEntry.nickname}님 120% 안심 예치(${preDepositPerPerson.toLocaleString("ko-KR")}원) 완료`,
           settledAt: null,
           updatedAt: nowIso,
         },
         nextStatus: room.status,
+        nextMaxCapacity: room.maxCapacity,
         nextTotalFare: room.totalFare,
         clearReviews: false,
+        systemMessage: allRequiredPaid
+          ? createSystemMessage(
+              `동승자 전원 안심 예치(${collectedEscrowAmount.toLocaleString("ko-KR")}원)가 완료되었습니다. 이제 방장님이 본인 카드로 택시를 결제하고 하차 후 영수증을 스캔합니다.`,
+              nowIso
+            )
+          : null,
       };
     }
 
-    const paidUserIds = room.members.map((m) => m.userId);
-    const virtualCard = generateMockVirtualCard(room.id, preDepositTotal);
+    const virtualCard = allRequiredPaid
+      ? generateMockVirtualCard(room.id, preDepositTotal)
+      : null;
+    const nextStage: SettlementStage = allRequiredPaid
+      ? "VIRTUAL_CARD_ISSUED"
+      : "DEPOSIT_COLLECTING";
 
     return {
       nextSettlement: {
         mode: "VIRTUAL_CARD",
-        stage: "VIRTUAL_CARD_ISSUED",
+        stage: nextStage,
+        lockedMemberCount: lockedCount,
+        requiredPayerIds,
         paidUserIds,
+        deposits: nextDeposits,
         preDepositTotal,
         preDepositPerPerson,
-        virtualCardLast4: virtualCard.last4,
+        collectedEscrowAmount,
+        virtualCardLast4: virtualCard?.last4 ?? null,
         virtualCardLimit: preDepositTotal,
         hostPayoutAccountMasked: null,
         hostPayoutAmount: 0,
+        hostNetShare: 0,
         actualFare: null,
         actualPerPerson: null,
         refundPerPerson: 0,
         extraChargePerPerson: 0,
         ocrScenarioLabel: null,
+        lastEventNotice: allRequiredPaid
+          ? `전원(${requiredPayerIds.length}명 · ${collectedEscrowAmount.toLocaleString("ko-KR")}원) 예치 완료! 1회용 가상카드가 발급되었습니다.`
+          : `${newEntry.nickname}님 120% 안심 예치(${preDepositPerPerson.toLocaleString("ko-KR")}원) 완료`,
         settledAt: null,
         updatedAt: nowIso,
       },
       nextStatus: room.status,
+      nextMaxCapacity: room.maxCapacity,
       nextTotalFare: room.totalFare,
       clearReviews: false,
+      systemMessage: allRequiredPaid
+        ? createSystemMessage(
+            `참여자 전원 120% 예치(${collectedEscrowAmount.toLocaleString("ko-KR")}원)가 완료되어 방장님께 1회용 가상카드가 발급되었습니다.`,
+            nowIso
+          )
+        : null,
     };
   }
 
-  // action === "submit_ocr_receipt"
+  // 7) 시연 전용 일괄 예치 (demo_complete_all_deposits)
+  if (input.action === "demo_complete_all_deposits") {
+    if (room.status !== "MATCHED") {
+      throw new RoomDomainError(
+        "ROOM_NOT_LOCKED",
+        "먼저 「현재 인원으로 모집 마감」을 눌러 인원을 확정한 뒤 시연 일괄 예치를 진행해 주세요.",
+        409
+      );
+    }
+
+    if (HARD_LOCKED_STAGES.has(currentStage)) {
+      throw new RoomDomainError(
+        "SETTLEMENT_LOCKED",
+        "이미 전원 예치가 완료되었거나 최종 정산이 종료된 택시팟입니다.",
+        409
+      );
+    }
+
+    const lockedCount =
+      room.settlement?.lockedMemberCount &&
+      room.settlement.lockedMemberCount >= 2
+        ? room.settlement.lockedMemberCount
+        : room.members.length;
+    const requiredPayerIds =
+      room.settlement?.requiredPayerIds &&
+      room.settlement.requiredPayerIds.length > 0
+        ? room.settlement.requiredPayerIds
+        : computeRequiredPayerIds(room, currentMode);
+
+    if (requiredPayerIds.length === 0) {
+      throw new RoomDomainError(
+        "ROOM_NOT_RECRUITING",
+        "예치 대상 동승자가 최소 1명 이상 필요합니다.",
+        409
+      );
+    }
+
+    const computedPre = calculatePreDeposit(room.estimatedFare, lockedCount);
+    const preDepositTotal =
+      room.settlement?.preDepositTotal && room.settlement.preDepositTotal > 0
+        ? room.settlement.preDepositTotal
+        : computedPre.preDepositTotal;
+    const preDepositPerPerson =
+      room.settlement?.preDepositPerPerson &&
+      room.settlement.preDepositPerPerson > 0
+        ? room.settlement.preDepositPerPerson
+        : computedPre.preDepositPerPerson;
+
+    const alreadyHeld = new Set(
+      existingDeposits.filter((d) => d.status === "HELD").map((d) => d.userId)
+    );
+    const addedEntries: DepositLedgerEntryDTO[] = [];
+
+    for (const payerId of requiredPayerIds) {
+      if (alreadyHeld.has(payerId)) continue;
+      const member = room.members.find((m) => m.userId === payerId);
+      addedEntries.push({
+        id: `dep-${crypto.randomBytes(5).toString("hex")}`,
+        userId: payerId,
+        nickname: member?.nickname ?? payerId,
+        amount: preDepositPerPerson,
+        status: "HELD",
+        note: "120% 안심 에스크로 예치 (시연 일괄)",
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+    }
+
+    const nextDeposits = [...existingDeposits, ...addedEntries].slice(-30);
+    const paidUserIds = Array.from(
+      new Set(
+        nextDeposits.filter((d) => d.status === "HELD").map((d) => d.userId)
+      )
+    );
+    const collectedEscrowAmount = sumActiveEscrowDeposits(nextDeposits);
+
+    if (currentMode === "HOST_CARD_ESCROW") {
+      return {
+        nextSettlement: {
+          mode: "HOST_CARD_ESCROW",
+          stage: "HOST_ESCROW_READY",
+          lockedMemberCount: lockedCount,
+          requiredPayerIds,
+          paidUserIds,
+          deposits: nextDeposits,
+          preDepositTotal,
+          preDepositPerPerson,
+          collectedEscrowAmount,
+          virtualCardLast4: null,
+          virtualCardLimit: 0,
+          hostPayoutAccountMasked: maskedAccount,
+          hostPayoutAmount: 0,
+          hostNetShare: 0,
+          actualFare: null,
+          actualPerPerson: null,
+          refundPerPerson: 0,
+          extraChargePerPerson: 0,
+          ocrScenarioLabel: null,
+          lastEventNotice: `시연 도우미로 동승자 전원(${requiredPayerIds.length}명 · ${collectedEscrowAmount.toLocaleString("ko-KR")}원) 예치가 완료되었습니다.`,
+          settledAt: null,
+          updatedAt: nowIso,
+        },
+        nextStatus: room.status,
+        nextMaxCapacity: room.maxCapacity,
+        nextTotalFare: room.totalFare,
+        clearReviews: false,
+        systemMessage: createSystemMessage(
+          `[시연] 동승자 전원 예치(${collectedEscrowAmount.toLocaleString("ko-KR")}원)가 완료되었습니다. 방장 본인카드 결제 단계로 전환합니다.`,
+          nowIso
+        ),
+      };
+    }
+
+    const virtualCard = generateMockVirtualCard(room.id, preDepositTotal);
+    return {
+      nextSettlement: {
+        mode: "VIRTUAL_CARD",
+        stage: "VIRTUAL_CARD_ISSUED",
+        lockedMemberCount: lockedCount,
+        requiredPayerIds,
+        paidUserIds,
+        deposits: nextDeposits,
+        preDepositTotal,
+        preDepositPerPerson,
+        collectedEscrowAmount,
+        virtualCardLast4: virtualCard.last4,
+        virtualCardLimit: preDepositTotal,
+        hostPayoutAccountMasked: null,
+        hostPayoutAmount: 0,
+        hostNetShare: 0,
+        actualFare: null,
+        actualPerPerson: null,
+        refundPerPerson: 0,
+        extraChargePerPerson: 0,
+        ocrScenarioLabel: null,
+        lastEventNotice: `시연 도우미로 전원(${requiredPayerIds.length}명 · ${collectedEscrowAmount.toLocaleString("ko-KR")}원) 예치 및 1회용 가상카드 발급이 완료되었습니다.`,
+        settledAt: null,
+        updatedAt: nowIso,
+      },
+      nextStatus: room.status,
+      nextMaxCapacity: room.maxCapacity,
+      nextTotalFare: room.totalFare,
+      clearReviews: false,
+      systemMessage: createSystemMessage(
+        `[시연] 전원 예치(${collectedEscrowAmount.toLocaleString("ko-KR")}원) 완료 · 1회용 가상카드가 발급되었습니다.`,
+        nowIso
+      ),
+    };
+  }
+
+  // 8) 영수증 OCR 최종 정산 (submit_ocr_receipt — 방장 전용 · 복식부기 0원 오차 · 이상 고액 차단)
   if (room.hostId !== input.userId) {
     throw new RoomDomainError(
       "FORBIDDEN",
@@ -321,46 +868,94 @@ function computeNextSettlementTransition(
   }
 
   const readyStage =
-    room.settlement?.stage === "HOST_ESCROW_READY" ||
-    room.settlement?.stage === "VIRTUAL_CARD_ISSUED";
+    currentStage === "HOST_ESCROW_READY" ||
+    currentStage === "VIRTUAL_CARD_ISSUED";
   if (!readyStage || !room.settlement) {
     throw new RoomDomainError(
       "ROOM_NOT_RECRUITING",
-      "120% 안심 예치 완료 이후에 영수증 OCR 정산을 제출할 수 있습니다.",
+      "전원 120% 안심 예치가 완료된 이후에만 영수증 OCR 정산을 제출할 수 있습니다.",
       409
     );
   }
 
+  // 이상 고액(예상 요금 200% 초과) 사기/오인식 차단 가드 (D4)
+  const maxAllowedFare = Math.round(
+    room.estimatedFare * MAX_ABNORMAL_FARE_RATIO
+  );
+  if (input.actualFare > maxAllowedFare) {
+    throw new RoomDomainError(
+      "VALIDATION_ERROR",
+      `영수증 금액(${input.actualFare.toLocaleString("ko-KR")}원)이 예상 요금의 200%(${maxAllowedFare.toLocaleString("ko-KR")}원)를 초과해 자동 정산이 보류되었습니다. 영수증을 다시 확인해 주세요.`,
+      400
+    );
+  }
+
+  const lockedCount =
+    room.settlement.lockedMemberCount >= 2
+      ? room.settlement.lockedMemberCount
+      : room.members.length;
+
   const calc = calculateFinalSettlement({
     estimatedFare: room.estimatedFare,
-    memberCount,
+    memberCount: lockedCount,
     actualFare: input.actualFare,
     mode: currentMode,
+    lockedPerPersonDeposit: room.settlement.preDepositPerPerson,
   });
+
+  const settledDeposits: DepositLedgerEntryDTO[] = existingDeposits.map(
+    (entry) => {
+      if (entry.status === "HELD") {
+        return {
+          ...entry,
+          status: "SETTLED" as const,
+          note:
+            calc.extraChargePerPerson > 0
+              ? `실요금 ${calc.actualPerPerson.toLocaleString("ko-KR")}원 정산 · 초과 +${calc.extraChargePerPerson.toLocaleString("ko-KR")}원 후불`
+              : `실요금 ${calc.actualPerPerson.toLocaleString("ko-KR")}원 정산 · ${calc.refundPerPerson.toLocaleString("ko-KR")}원 자동 환급`,
+          updatedAt: nowIso,
+        };
+      }
+      return { ...entry };
+    }
+  );
+
+  const settledNotice =
+    currentMode === "HOST_CARD_ESCROW"
+      ? `영수증 OCR 정산 완료! 방장 계좌로 +${calc.hostPayoutAmount.toLocaleString("ko-KR")}원 자동 입금, 동승자 1인 ${calc.refundPerPerson.toLocaleString("ko-KR")}원 환급.`
+      : `영수증 OCR 정산 완료! 1인 실요금 ${calc.actualPerPerson.toLocaleString("ko-KR")}원 확정, ${calc.refundPerPerson.toLocaleString("ko-KR")}원 환급.`;
 
   return {
     nextSettlement: {
       mode: currentMode,
       stage: "SETTLED",
+      lockedMemberCount: lockedCount,
+      requiredPayerIds: room.settlement.requiredPayerIds,
       paidUserIds: room.settlement.paidUserIds,
+      deposits: settledDeposits,
       preDepositTotal: calc.preDepositTotal,
       preDepositPerPerson: calc.preDepositPerPerson,
+      collectedEscrowAmount: sumActiveEscrowDeposits(settledDeposits),
       virtualCardLast4: room.settlement.virtualCardLast4,
       virtualCardLimit: room.settlement.virtualCardLimit,
       hostPayoutAccountMasked:
         currentMode === "HOST_CARD_ESCROW" ? maskedAccount : null,
       hostPayoutAmount: calc.hostPayoutAmount,
+      hostNetShare: calc.hostNetShare,
       actualFare: calc.actualFare,
       actualPerPerson: calc.actualPerPerson,
       refundPerPerson: calc.refundPerPerson,
       extraChargePerPerson: calc.extraChargePerPerson,
       ocrScenarioLabel: input.ocrScenarioLabel,
+      lastEventNotice: settledNotice,
       settledAt: nowIso,
       updatedAt: nowIso,
     },
     nextStatus: "COMPLETED",
+    nextMaxCapacity: room.maxCapacity,
     nextTotalFare: calc.actualFare,
     clearReviews: false,
+    systemMessage: createSystemMessage(settledNotice, nowIso),
   };
 }
 
@@ -400,21 +995,38 @@ interface RawMongoReview {
   createdAt: string | Date | RawMongoDate;
 }
 
+interface RawMongoDeposit {
+  id: string;
+  userId: string;
+  nickname: string;
+  amount: number;
+  status: DepositStatus;
+  note: string;
+  createdAt: string | Date | RawMongoDate;
+  updatedAt: string | Date | RawMongoDate;
+}
+
 interface RawMongoSettlement {
   mode?: SettlementMode;
   stage: SettlementStage;
+  lockedMemberCount?: number;
+  requiredPayerIds?: string[];
   paidUserIds: string[];
+  deposits?: RawMongoDeposit[];
   preDepositTotal: number;
   preDepositPerPerson: number;
+  collectedEscrowAmount?: number;
   virtualCardLast4?: string | null;
   virtualCardLimit: number;
   hostPayoutAccountMasked?: string | null;
   hostPayoutAmount?: number;
+  hostNetShare?: number;
   actualFare?: number | null;
   actualPerPerson?: number | null;
   refundPerPerson?: number;
   extraChargePerPerson?: number;
   ocrScenarioLabel?: string | null;
+  lastEventNotice?: string | null;
   settledAt?: string | Date | RawMongoDate | null;
   updatedAt: string | Date | RawMongoDate;
 }
@@ -451,7 +1063,59 @@ function normalizeOid(value: string | RawMongoOid): string {
   return typeof value === "string" ? value : value.$oid;
 }
 
+function toPrismaSettlementInput(
+  settlement: RoomSettlementDTO | null
+): Prisma.RoomSettlementNullableCreateEnvelopeInput["set"] | null {
+  if (!settlement) return null;
+  return {
+    mode: settlement.mode,
+    stage: settlement.stage,
+    lockedMemberCount: settlement.lockedMemberCount,
+    requiredPayerIds: settlement.requiredPayerIds,
+    paidUserIds: settlement.paidUserIds,
+    deposits: settlement.deposits.map((d) => ({
+      id: d.id,
+      userId: d.userId,
+      nickname: d.nickname,
+      amount: d.amount,
+      status: d.status,
+      note: d.note,
+      createdAt: new Date(d.createdAt),
+      updatedAt: new Date(d.updatedAt),
+    })),
+    preDepositTotal: settlement.preDepositTotal,
+    preDepositPerPerson: settlement.preDepositPerPerson,
+    collectedEscrowAmount: settlement.collectedEscrowAmount,
+    virtualCardLast4: settlement.virtualCardLast4,
+    virtualCardLimit: settlement.virtualCardLimit,
+    hostPayoutAccountMasked: settlement.hostPayoutAccountMasked,
+    hostPayoutAmount: settlement.hostPayoutAmount,
+    hostNetShare: settlement.hostNetShare,
+    actualFare: settlement.actualFare,
+    actualPerPerson: settlement.actualPerPerson,
+    refundPerPerson: settlement.refundPerPerson,
+    extraChargePerPerson: settlement.extraChargePerPerson,
+    ocrScenarioLabel: settlement.ocrScenarioLabel,
+    lastEventNotice: settlement.lastEventNotice,
+    settledAt: settlement.settledAt ? new Date(settlement.settledAt) : null,
+    updatedAt: new Date(settlement.updatedAt),
+  };
+}
+
 function mapRawMongoRoom(doc: RawMongoRoomDoc): RoomDTO {
+  const mappedDeposits: DepositLedgerEntryDTO[] = (
+    doc.settlement?.deposits ?? []
+  ).map((d) => ({
+    id: d.id,
+    userId: d.userId,
+    nickname: d.nickname,
+    amount: d.amount,
+    status: d.status,
+    note: d.note,
+    createdAt: normalizeIsoDate(d.createdAt),
+    updatedAt: normalizeIsoDate(d.updatedAt),
+  }));
+
   return {
     id: normalizeOid(doc._id),
     hostId: doc.hostId,
@@ -491,19 +1155,28 @@ function mapRawMongoRoom(doc: RawMongoRoomDoc): RoomDTO {
       ? {
           mode: doc.settlement.mode ?? "HOST_CARD_ESCROW",
           stage: doc.settlement.stage,
+          lockedMemberCount:
+            doc.settlement.lockedMemberCount ?? doc.currentCount,
+          requiredPayerIds: doc.settlement.requiredPayerIds ?? [],
           paidUserIds: doc.settlement.paidUserIds ?? [],
+          deposits: mappedDeposits,
           preDepositTotal: doc.settlement.preDepositTotal,
           preDepositPerPerson: doc.settlement.preDepositPerPerson,
+          collectedEscrowAmount:
+            doc.settlement.collectedEscrowAmount ??
+            sumActiveEscrowDeposits(mappedDeposits),
           virtualCardLast4: doc.settlement.virtualCardLast4 ?? null,
           virtualCardLimit: doc.settlement.virtualCardLimit,
           hostPayoutAccountMasked:
             doc.settlement.hostPayoutAccountMasked ?? null,
           hostPayoutAmount: doc.settlement.hostPayoutAmount ?? 0,
+          hostNetShare: doc.settlement.hostNetShare ?? 0,
           actualFare: doc.settlement.actualFare ?? null,
           actualPerPerson: doc.settlement.actualPerPerson ?? null,
           refundPerPerson: doc.settlement.refundPerPerson ?? 0,
           extraChargePerPerson: doc.settlement.extraChargePerPerson ?? 0,
           ocrScenarioLabel: doc.settlement.ocrScenarioLabel ?? null,
+          lastEventNotice: doc.settlement.lastEventNotice ?? null,
           settledAt: doc.settlement.settledAt
             ? normalizeIsoDate(doc.settlement.settledAt)
             : null,
@@ -553,24 +1226,52 @@ function mapPrismaRoom(record: {
   settlement: {
     mode: SettlementMode;
     stage: SettlementStage;
+    lockedMemberCount: number;
+    requiredPayerIds: string[];
     paidUserIds: string[];
+    deposits: Array<{
+      id: string;
+      userId: string;
+      nickname: string;
+      amount: number;
+      status: DepositStatus;
+      note: string;
+      createdAt: Date;
+      updatedAt: Date;
+    }>;
     preDepositTotal: number;
     preDepositPerPerson: number;
+    collectedEscrowAmount: number;
     virtualCardLast4: string | null;
     virtualCardLimit: number;
     hostPayoutAccountMasked: string | null;
     hostPayoutAmount: number;
+    hostNetShare: number;
     actualFare: number | null;
     actualPerPerson: number | null;
     refundPerPerson: number;
     extraChargePerPerson: number;
     ocrScenarioLabel: string | null;
+    lastEventNotice: string | null;
     settledAt: Date | null;
     updatedAt: Date;
   } | null;
   createdAt: Date;
   updatedAt: Date;
 }): RoomDTO {
+  const mappedDeposits: DepositLedgerEntryDTO[] = (
+    record.settlement?.deposits ?? []
+  ).map((d) => ({
+    id: d.id,
+    userId: d.userId,
+    nickname: d.nickname,
+    amount: d.amount,
+    status: d.status,
+    note: d.note,
+    createdAt: d.createdAt.toISOString(),
+    updatedAt: d.updatedAt.toISOString(),
+  }));
+
   return {
     id: record.id,
     hostId: record.hostId,
@@ -610,18 +1311,27 @@ function mapPrismaRoom(record: {
       ? {
           mode: record.settlement.mode ?? "HOST_CARD_ESCROW",
           stage: record.settlement.stage,
+          lockedMemberCount:
+            record.settlement.lockedMemberCount ?? record.currentCount,
+          requiredPayerIds: record.settlement.requiredPayerIds ?? [],
           paidUserIds: record.settlement.paidUserIds,
+          deposits: mappedDeposits,
           preDepositTotal: record.settlement.preDepositTotal,
           preDepositPerPerson: record.settlement.preDepositPerPerson,
+          collectedEscrowAmount:
+            record.settlement.collectedEscrowAmount ??
+            sumActiveEscrowDeposits(mappedDeposits),
           virtualCardLast4: record.settlement.virtualCardLast4,
           virtualCardLimit: record.settlement.virtualCardLimit,
           hostPayoutAccountMasked: record.settlement.hostPayoutAccountMasked,
           hostPayoutAmount: record.settlement.hostPayoutAmount,
+          hostNetShare: record.settlement.hostNetShare ?? 0,
           actualFare: record.settlement.actualFare,
           actualPerPerson: record.settlement.actualPerPerson,
           refundPerPerson: record.settlement.refundPerPerson,
           extraChargePerPerson: record.settlement.extraChargePerPerson,
           ocrScenarioLabel: record.settlement.ocrScenarioLabel,
+          lastEventNotice: record.settlement.lastEventNotice ?? null,
           settledAt: record.settlement.settledAt
             ? record.settlement.settledAt.toISOString()
             : null,
@@ -698,10 +1408,6 @@ class MongoPrismaRoomRepository implements RoomRepository {
     return mapPrismaRoom(created);
   }
 
-  /**
-   * MongoDB 단일 도큐먼트 원자적 갱신(findAndModify + $expr)으로 4인 정원 초과(Race Condition)를 원천 차단합니다.
-   * 단순 SELECT -> UPDATE가 아닌, DB 쓰기 락 내부에서 조건 검사·카운트 증가·멤버 추가를 1회 원자 연산으로 처리합니다.
-   */
   async joinRoomAtomic(
     roomId: string,
     input: JoinRoomInput
@@ -766,7 +1472,7 @@ class MongoPrismaRoomRepository implements RoomRepository {
       }
       throw new RoomDomainError(
         "ROOM_NOT_RECRUITING",
-        "현재 모집 중인 방이 아닙니다.",
+        "이미 모집이 마감되어 정산이 진행 중인 방입니다.",
         409
       );
     }
@@ -811,15 +1517,53 @@ class MongoPrismaRoomRepository implements RoomRepository {
       );
     }
 
+    const existingBefore = await this.getRoomById(roomId);
+    if (!existingBefore) {
+      throw new RoomDomainError(
+        "ROOM_NOT_FOUND",
+        "존재하지 않는 동승 방입니다.",
+        404
+      );
+    }
+    const leavingMember = existingBefore.members.find(
+      (m) => m.userId === userId
+    );
+    if (!leavingMember) {
+      throw new RoomDomainError(
+        "NOT_A_MEMBER",
+        "해당 택시팟의 참여자가 아닙니다.",
+        409
+      );
+    }
+
+    // 불변식 ③: 전원 예치 완료 또는 정산 완료 상태에서는 임의 퇴장 원천 차단 (C5/C6/C7)
+    if (
+      existingBefore.status === "COMPLETED" ||
+      (existingBefore.settlement &&
+        HARD_LOCKED_STAGES.has(existingBefore.settlement.stage))
+    ) {
+      throw new RoomDomainError(
+        "SETTLEMENT_LOCKED",
+        existingBefore.status === "COMPLETED"
+          ? "정산이 완료된 택시팟에서는 퇴장할 수 없습니다."
+          : "전원 120% 예치가 완료되어 임의로 나갈 수 없습니다. 탑승 전 합의 취소는 방장의 「운행 취소 · 전원 환불」을 이용해 주세요.",
+        409
+      );
+    }
+
     const prisma = getPrismaClient();
     const nowIso = new Date().toISOString();
 
+    // DB 원자적 락: 동시 최종 예치와 경합해도 LOCKED 스테이지에 들어가면 퇴장 거절!
     const pullResult = (await prisma.$runCommandRaw({
       findAndModify: "rooms",
       query: {
         _id: { $oid: roomId },
         status: { $in: ["RECRUITING", "MATCHED"] },
         "members.userId": userId,
+        "settlement.stage": {
+          $nin: ["HOST_ESCROW_READY", "VIRTUAL_CARD_ISSUED", "SETTLED"],
+        },
       },
       update: {
         $pull: { members: { userId } },
@@ -830,17 +1574,22 @@ class MongoPrismaRoomRepository implements RoomRepository {
     })) as unknown as { value?: RawMongoRoomDoc | null };
 
     if (!pullResult.value) {
-      const existing = await this.getRoomById(roomId);
-      if (!existing) {
+      const latest = await this.getRoomById(roomId);
+      if (
+        latest &&
+        (latest.status === "COMPLETED" ||
+          (latest.settlement &&
+            HARD_LOCKED_STAGES.has(latest.settlement.stage)))
+      ) {
         throw new RoomDomainError(
-          "ROOM_NOT_FOUND",
-          "존재하지 않는 동승 방입니다.",
-          404
+          "SETTLEMENT_LOCKED",
+          "전원 예치가 완료되어 임의로 나갈 수 없습니다. 방장의 「운행 취소 · 전원 환불」을 이용해 주세요.",
+          409
         );
       }
       throw new RoomDomainError(
         "NOT_A_MEMBER",
-        "해당 택시팟의 참여자가 아닙니다.",
+        "해당 택시팟에서 퇴장할 수 없는 상태입니다.",
         409
       );
     }
@@ -848,12 +1597,69 @@ class MongoPrismaRoomRepository implements RoomRepository {
     let room = mapRawMongoRoom(pullResult.value);
     let promotedHostId: string | null = null;
     let cancelled = false;
+    let refundedCount = 0;
+    let refundedAmount = 0;
+
+    // 불변식 ③: 예치 진행 중(DEPOSIT_COLLECTING) 퇴장 시 HELD 예치금 전원 100% 자동 환불 롤백 (C2/C3/C4)
+    const heldBefore = getHeldDeposits(room.settlement?.deposits ?? []);
+    let nextSettlement: RoomSettlementDTO | null = room.settlement;
+    const nextMessages = [...room.messages];
+
+    if (heldBefore.length > 0 && room.settlement) {
+      const rollback = refundAllHeldDeposits(
+        room.settlement.deposits,
+        `${leavingMember.nickname}님 퇴장 · 인원 변경으로 100% 자동 환불`,
+        nowIso
+      );
+      refundedCount = rollback.refundedCount;
+      refundedAmount = rollback.refundedAmount;
+
+      const notice = `${leavingMember.nickname}님 퇴장으로 인원이 변경되어 기존 예치금 ${refundedCount}건(총 ${refundedAmount.toLocaleString("ko-KR")}원)이 100% 자동 환불되었습니다.`;
+      nextMessages.push(createSystemMessage(notice, nowIso));
+
+      nextSettlement = {
+        ...room.settlement,
+        stage: "IDLE",
+        lockedMemberCount: 0,
+        requiredPayerIds: [],
+        paidUserIds: [],
+        deposits: rollback.nextDeposits,
+        collectedEscrowAmount: 0,
+        virtualCardLast4: null,
+        lastEventNotice: notice,
+        updatedAt: nowIso,
+      };
+    } else if (room.settlement && room.settlement.stage === "IDLE") {
+      // IDLE 상태에서 퇴장 시 스냅샷 초기화(과거 환불 원장은 보존)
+      nextSettlement =
+        room.settlement.deposits.length > 0
+          ? {
+              ...room.settlement,
+              lockedMemberCount: 0,
+              requiredPayerIds: [],
+              paidUserIds: [],
+              collectedEscrowAmount: 0,
+              updatedAt: nowIso,
+            }
+          : null;
+    }
 
     if (room.members.length === 0) {
       cancelled = true;
       const updated = await prisma.room.update({
         where: { id: roomId },
-        data: { status: "CANCELLED", currentCount: 0 },
+        data: {
+          status: "CANCELLED",
+          currentCount: 0,
+          settlement: toPrismaSettlementInput(nextSettlement),
+          messages: nextMessages.slice(-50).map((msg) => ({
+            id: msg.id,
+            userId: msg.userId,
+            nickname: msg.nickname,
+            content: msg.content,
+            createdAt: new Date(msg.createdAt),
+          })),
+        },
       });
       room = mapPrismaRoom(updated);
     } else {
@@ -867,7 +1673,6 @@ class MongoPrismaRoomRepository implements RoomRepository {
 
       let nextHostId = room.hostId;
       if (room.hostId === userId && nextMembers[0]) {
-        // 방장 이탈 시 2번째 입장자에게 방장 권한 자동 위임
         nextMembers[0].role = "HOST";
         nextHostId = nextMembers[0].userId;
         promotedHostId = nextHostId;
@@ -876,7 +1681,9 @@ class MongoPrismaRoomRepository implements RoomRepository {
       const nextStatus: RoomStatus =
         room.status === "MATCHED" && nextMembers.length < room.maxCapacity
           ? "RECRUITING"
-          : room.status;
+          : room.status === "MATCHED"
+            ? "RECRUITING"
+            : room.status;
 
       const updated = await prisma.room.update({
         where: { id: roomId },
@@ -885,12 +1692,26 @@ class MongoPrismaRoomRepository implements RoomRepository {
           status: nextStatus,
           currentCount: nextMembers.length,
           members: nextMembers,
+          settlement: toPrismaSettlementInput(nextSettlement),
+          messages: nextMessages.slice(-50).map((msg) => ({
+            id: msg.id,
+            userId: msg.userId,
+            nickname: msg.nickname,
+            content: msg.content,
+            createdAt: new Date(msg.createdAt),
+          })),
         },
       });
       room = mapPrismaRoom(updated);
     }
 
-    return { room, promotedHostId, cancelled };
+    return {
+      room,
+      promotedHostId,
+      cancelled,
+      refundedCount,
+      refundedAmount,
+    };
   }
 
   async quickMatchAtomic(input: QuickMatchInput): Promise<JoinRoomResult> {
@@ -953,7 +1774,7 @@ class MongoPrismaRoomRepository implements RoomRepository {
       findAndModify: "rooms",
       query: {
         _id: { $oid: roomId },
-        status: { $in: ["RECRUITING", "MATCHED"] },
+        status: { $in: ["RECRUITING", "MATCHED", "COMPLETED"] },
         "members.userId": input.userId,
       },
       update: {
@@ -1052,38 +1873,73 @@ class MongoPrismaRoomRepository implements RoomRepository {
       );
     }
 
-    const { nextSettlement, nextStatus, nextTotalFare, clearReviews } =
-      computeNextSettlementTransition(existing, input);
+    const {
+      nextSettlement,
+      nextStatus,
+      nextMaxCapacity,
+      nextTotalFare,
+      clearReviews,
+      systemMessage,
+    } = computeNextSettlementTransition(existing, input);
 
     const prisma = getPrismaClient();
+
+    // A6 동시성 방어: lock_room은 단일 문서 원자적 상태 전이로 뒤늦은 /join 경합을 원천 차단
+    if (input.action === "lock_room" && existing.status === "RECRUITING") {
+      const lockedRaw = (await prisma.$runCommandRaw({
+        findAndModify: "rooms",
+        query: {
+          _id: { $oid: roomId },
+          status: "RECRUITING",
+          hostId: input.userId,
+          currentCount: existing.currentCount,
+        },
+        update: {
+          $set: {
+            status: "MATCHED",
+            maxCapacity: existing.currentCount,
+            updatedAt: { $date: new Date().toISOString() },
+          },
+        },
+        new: true,
+      })) as unknown as { value?: RawMongoRoomDoc | null };
+
+      if (!lockedRaw.value) {
+        const refreshed = await this.getRoomById(roomId);
+        if (refreshed && refreshed.status === "MATCHED") {
+          return refreshed;
+        }
+        throw new RoomDomainError(
+          "ROOM_NOT_RECRUITING",
+          "참여 인원이 방금 변경되었습니다. 최신 인원을 확인한 뒤 다시 마감해 주세요.",
+          409
+        );
+      }
+    }
+
+    const nextMessages = systemMessage
+      ? [...existing.messages, systemMessage].slice(-50)
+      : null;
+
     const updated = await prisma.room.update({
       where: { id: roomId },
       data: {
         status: nextStatus,
+        maxCapacity: nextMaxCapacity,
         totalFare: nextTotalFare,
         ...(clearReviews ? { reviews: [] } : {}),
-        settlement: nextSettlement
+        ...(nextMessages
           ? {
-              mode: nextSettlement.mode,
-              stage: nextSettlement.stage,
-              paidUserIds: nextSettlement.paidUserIds,
-              preDepositTotal: nextSettlement.preDepositTotal,
-              preDepositPerPerson: nextSettlement.preDepositPerPerson,
-              virtualCardLast4: nextSettlement.virtualCardLast4,
-              virtualCardLimit: nextSettlement.virtualCardLimit,
-              hostPayoutAccountMasked: nextSettlement.hostPayoutAccountMasked,
-              hostPayoutAmount: nextSettlement.hostPayoutAmount,
-              actualFare: nextSettlement.actualFare,
-              actualPerPerson: nextSettlement.actualPerPerson,
-              refundPerPerson: nextSettlement.refundPerPerson,
-              extraChargePerPerson: nextSettlement.extraChargePerPerson,
-              ocrScenarioLabel: nextSettlement.ocrScenarioLabel,
-              settledAt: nextSettlement.settledAt
-                ? new Date(nextSettlement.settledAt)
-                : null,
-              updatedAt: new Date(nextSettlement.updatedAt),
+              messages: nextMessages.map((msg) => ({
+                id: msg.id,
+                userId: msg.userId,
+                nickname: msg.nickname,
+                content: msg.content,
+                createdAt: new Date(msg.createdAt),
+              })),
             }
-          : null,
+          : {}),
+        settlement: toPrismaSettlementInput(nextSettlement),
       },
     });
 
@@ -1249,7 +2105,9 @@ function cloneRoom(room: RoomDTO): RoomDTO {
     settlement: room.settlement
       ? {
           ...room.settlement,
+          requiredPayerIds: [...room.settlement.requiredPayerIds],
           paidUserIds: [...room.settlement.paidUserIds],
+          deposits: room.settlement.deposits.map((d) => ({ ...d })),
         }
       : null,
   };
@@ -1378,10 +2236,6 @@ export class LocalAtomicRoomRepository implements RoomRepository {
     return state;
   }
 
-  /**
-   * 방 단위 직렬화 뮤텍스(Atomic Critical Section)
-   * 동시 요청이 유입되어도 조건 확인 -> 카운트 증가 -> 상태 전이를 원자적으로 실행합니다.
-   */
   private async withRoomLock<T>(
     roomId: string,
     task: () => Promise<T>
@@ -1489,7 +2343,6 @@ export class LocalAtomicRoomRepository implements RoomRepository {
     input: JoinRoomInput
   ): Promise<JoinRoomResult> {
     return this.withRoomLock(roomId, async () => {
-      // 실제 DB 네트워크 I/O 경합 상황을 재현하는 마이크로태스크 양보
       await Promise.resolve();
 
       const state = this.ensureSeeded();
@@ -1510,18 +2363,22 @@ export class LocalAtomicRoomRepository implements RoomRepository {
         );
       }
 
-      if (room.currentCount >= room.maxCapacity) {
+      if (room.status !== "RECRUITING") {
         throw new RoomDomainError(
-          "ROOM_FULL",
-          `정원(${room.maxCapacity}명)이 마감되어 참여할 수 없습니다.`,
+          room.currentCount >= room.maxCapacity
+            ? "ROOM_FULL"
+            : "ROOM_NOT_RECRUITING",
+          room.currentCount >= room.maxCapacity
+            ? `정원(${room.maxCapacity}명)이 마감되어 참여할 수 없습니다.`
+            : "이미 모집이 마감되어 정산이 진행 중인 방입니다.",
           409
         );
       }
 
-      if (room.status !== "RECRUITING") {
+      if (room.currentCount >= room.maxCapacity) {
         throw new RoomDomainError(
-          "ROOM_NOT_RECRUITING",
-          "현재 모집 중인 방이 아닙니다.",
+          "ROOM_FULL",
+          `정원(${room.maxCapacity}명)이 마감되어 참여할 수 없습니다.`,
           409
         );
       }
@@ -1571,10 +2428,72 @@ export class LocalAtomicRoomRepository implements RoomRepository {
         );
       }
 
+      // 불변식 ③: 전원 예치 완료 또는 정산 완료 상태에서는 임의 퇴장 원천 차단 (C5/C6/C7)
+      if (
+        room.status === "COMPLETED" ||
+        (room.settlement && HARD_LOCKED_STAGES.has(room.settlement.stage))
+      ) {
+        throw new RoomDomainError(
+          "SETTLEMENT_LOCKED",
+          room.status === "COMPLETED"
+            ? "정산이 완료된 택시팟에서는 퇴장할 수 없습니다."
+            : "전원 120% 예치가 완료되어 임의로 나갈 수 없습니다. 탑승 전 합의 취소는 방장의 「운행 취소 · 전원 환불」을 이용해 주세요.",
+          409
+        );
+      }
+
+      const now = new Date().toISOString();
+      const leavingMember = room.members[idx]!;
       const wasHost = room.hostId === userId;
+      let refundedCount = 0;
+      let refundedAmount = 0;
+
+      // 불변식 ③: 예치 진행 중 이탈 시 HELD 원장 전원 100% 자동 환불 롤백 (C2/C3/C4)
+      const heldBefore = getHeldDeposits(room.settlement?.deposits ?? []);
+      if (heldBefore.length > 0 && room.settlement) {
+        const rollback = refundAllHeldDeposits(
+          room.settlement.deposits,
+          `${leavingMember.nickname}님 퇴장 · 인원 변경으로 100% 자동 환불`,
+          now
+        );
+        refundedCount = rollback.refundedCount;
+        refundedAmount = rollback.refundedAmount;
+
+        const notice = `${leavingMember.nickname}님 퇴장으로 인원이 변경되어 기존 예치금 ${refundedCount}건(총 ${refundedAmount.toLocaleString("ko-KR")}원)이 100% 자동 환불되었습니다.`;
+        room.messages.push(createSystemMessage(notice, now));
+        if (room.messages.length > 50) {
+          room.messages.splice(0, room.messages.length - 50);
+        }
+
+        room.settlement = {
+          ...room.settlement,
+          stage: "IDLE",
+          lockedMemberCount: 0,
+          requiredPayerIds: [],
+          paidUserIds: [],
+          deposits: rollback.nextDeposits,
+          collectedEscrowAmount: 0,
+          virtualCardLast4: null,
+          lastEventNotice: notice,
+          updatedAt: now,
+        };
+      } else if (room.settlement && room.settlement.stage === "IDLE") {
+        room.settlement =
+          room.settlement.deposits.length > 0
+            ? {
+                ...room.settlement,
+                lockedMemberCount: 0,
+                requiredPayerIds: [],
+                paidUserIds: [],
+                collectedEscrowAmount: 0,
+                updatedAt: now,
+              }
+            : null;
+      }
+
       room.members.splice(idx, 1);
       room.currentCount = room.members.length;
-      room.updatedAt = new Date().toISOString();
+      room.updatedAt = now;
 
       let promotedHostId: string | null = null;
       let cancelled = false;
@@ -1584,17 +2503,22 @@ export class LocalAtomicRoomRepository implements RoomRepository {
         cancelled = true;
       } else {
         if (wasHost && room.members[0]) {
-          // 방장 이탈 시 2번째 입장자에게 방장 권한 자동 위임
           room.members[0].role = "HOST";
           room.hostId = room.members[0].userId;
           promotedHostId = room.hostId;
         }
-        if (room.status === "MATCHED" && room.currentCount < room.maxCapacity) {
+        if (room.status === "MATCHED") {
           room.status = "RECRUITING";
         }
       }
 
-      return { room: cloneRoom(room), promotedHostId, cancelled };
+      return {
+        room: cloneRoom(room),
+        promotedHostId,
+        cancelled,
+        refundedCount,
+        refundedAmount,
+      };
     });
   }
 
@@ -1729,14 +2653,27 @@ export class LocalAtomicRoomRepository implements RoomRepository {
         );
       }
 
-      const { nextSettlement, nextStatus, nextTotalFare, clearReviews } =
-        computeNextSettlementTransition(room, input);
+      const {
+        nextSettlement,
+        nextStatus,
+        nextMaxCapacity,
+        nextTotalFare,
+        clearReviews,
+        systemMessage,
+      } = computeNextSettlementTransition(room, input);
 
       room.settlement = nextSettlement;
       room.status = nextStatus;
+      room.maxCapacity = nextMaxCapacity;
       room.totalFare = nextTotalFare;
       if (clearReviews) {
         room.reviews = [];
+      }
+      if (systemMessage) {
+        room.messages.push(systemMessage);
+        if (room.messages.length > 50) {
+          room.messages.splice(0, room.messages.length - 50);
+        }
       }
       room.updatedAt = new Date().toISOString();
 

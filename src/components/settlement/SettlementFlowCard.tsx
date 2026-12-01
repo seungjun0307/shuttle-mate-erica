@@ -2,13 +2,18 @@
 
 import { useState } from "react";
 import {
+  AlertCircle,
   Check,
   CreditCard,
   Landmark,
   Loader2,
   Lock,
+  ReceiptText,
+  RotateCcw,
   ShieldCheck,
   Sparkles,
+  Unlock,
+  Users,
   Wallet,
 } from "lucide-react";
 import { BentoCard } from "@/components/ui/BentoCard";
@@ -22,6 +27,7 @@ import type { RoomDTO } from "@/lib/rooms/types";
 import {
   calculatePreDeposit,
   generateMockHostPayoutAccount,
+  sumActiveEscrowDeposits,
   type SettlementMode,
   type SettlementStage,
 } from "@/lib/settlement";
@@ -35,33 +41,40 @@ interface SettlementFlowCardProps {
   onRoomUpdated: (room: RoomDTO) => void;
 }
 
+const IS_DEMO_MODE = process.env.NEXT_PUBLIC_DEMO_MODE !== "false";
+
 const HOST_ESCROW_STEPS = [
-  { id: 1, label: "동승자 120% 예치" },
-  { id: 2, label: "에스크로 보관" },
-  { id: 3, label: "방장 카드 결제" },
+  { id: 1, label: "인원 확정" },
+  { id: 2, label: "동승자 예치" },
+  { id: 3, label: "방장 카드결제" },
   { id: 4, label: "영수증 OCR" },
-  { id: 5, label: "계좌입금·환급" },
+  { id: 5, label: "입금·환급" },
 ] as const;
 
 const VIRTUAL_CARD_STEPS = [
-  { id: 1, label: "전원 120% 선결제" },
-  { id: 2, label: "가상카드 발급" },
-  { id: 3, label: "택시 결제" },
+  { id: 1, label: "인원 확정" },
+  { id: 2, label: "전원 예치" },
+  { id: 3, label: "가상카드 결제" },
   { id: 4, label: "영수증 OCR" },
   { id: 5, label: "차액 환급" },
 ] as const;
 
-function getActiveStepNumber(stage: SettlementStage): number {
+function getActiveStepNumber(
+  roomStatus: RoomDTO["status"],
+  stage: SettlementStage
+): number {
+  if (roomStatus === "RECRUITING") return 1;
   switch (stage) {
+    case "IDLE":
     case "DEPOSIT_COLLECTING":
-      return 1;
+      return 2;
     case "HOST_ESCROW_READY":
     case "VIRTUAL_CARD_ISSUED":
       return 3;
     case "SETTLED":
       return 5;
     default:
-      return 1;
+      return 2;
   }
 }
 
@@ -75,68 +88,138 @@ export function SettlementFlowCard({
   const { showToast } = useToast();
   const [pgOpen, setPgOpen] = useState(false);
   const [ocrOpen, setOcrOpen] = useState(false);
-  const [switchingMode, setSwitchingMode] = useState(false);
-  const [demoCompleting, setDemoCompleting] = useState(false);
-  const [resetting, setResetting] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
 
   const mode: SettlementMode = room.settlement?.mode ?? "HOST_CARD_ESCROW";
   const isHostEscrow = mode === "HOST_CARD_ESCROW";
   const stage: SettlementStage = room.settlement?.stage ?? "IDLE";
-  const activeStep = getActiveStepNumber(stage);
+  const isRecruiting = room.status === "RECRUITING";
+  const activeStep = getActiveStepNumber(room.status, stage);
   const pipelineSteps = isHostEscrow ? HOST_ESCROW_STEPS : VIRTUAL_CARD_STEPS;
 
-  const memberCount = Math.max(1, room.members.length);
-  const passengers = room.members.filter((m) => m.userId !== room.hostId);
-  const passengerCount = passengers.length;
-  const { preDepositTotal, preDepositPerPerson } = calculatePreDeposit(
-    room.estimatedFare,
-    memberCount
-  );
+  const deposits = room.settlement?.deposits ?? [];
+  const heldDeposits = deposits.filter((d) => d.status === "HELD");
+  const heldUserIds = new Set(heldDeposits.map((d) => d.userId));
+  const collectedEscrowAmount =
+    room.settlement?.collectedEscrowAmount ?? sumActiveEscrowDeposits(deposits);
 
-  const paidUserIds = room.settlement?.paidUserIds ?? [];
-  const requiredPayerCount = isHostEscrow ? passengerCount : room.members.length;
-  const paidRequiredCount = isHostEscrow
-    ? passengers.filter((p) => paidUserIds.includes(p.userId)).length
-    : paidUserIds.length;
-  const hasMyDeposit = paidUserIds.includes(currentUserId);
+  const lockedMemberCount =
+    room.settlement?.lockedMemberCount && room.settlement.lockedMemberCount >= 2
+      ? room.settlement.lockedMemberCount
+      : Math.max(1, room.members.length);
+
+  const computedPre = calculatePreDeposit(
+    room.estimatedFare,
+    lockedMemberCount
+  );
+  const preDepositTotal =
+    room.settlement?.preDepositTotal && room.settlement.preDepositTotal > 0
+      ? room.settlement.preDepositTotal
+      : computedPre.preDepositTotal;
+  const preDepositPerPerson =
+    room.settlement?.preDepositPerPerson &&
+    room.settlement.preDepositPerPerson > 0
+      ? room.settlement.preDepositPerPerson
+      : computedPre.preDepositPerPerson;
+
+  const requiredPayerIds =
+    room.settlement?.requiredPayerIds &&
+    room.settlement.requiredPayerIds.length > 0
+      ? room.settlement.requiredPayerIds
+      : isHostEscrow
+        ? room.members
+            .filter((m) => m.userId !== room.hostId)
+            .map((m) => m.userId)
+        : room.members.map((m) => m.userId);
+
+  const unpaidMembers = room.members.filter(
+    (m) => requiredPayerIds.includes(m.userId) && !heldUserIds.has(m.userId)
+  );
+  const paidRequiredCount = requiredPayerIds.filter((id) =>
+    heldUserIds.has(id)
+  ).length;
+  const isMyPaymentRequired = requiredPayerIds.includes(currentUserId);
+  const hasMyHeldDeposit = heldUserIds.has(currentUserId);
   const canSwitchMode =
-    isHost && stage === "IDLE" && paidUserIds.length === 0 && !switchingMode;
+    !isRecruiting &&
+    isHost &&
+    stage === "IDLE" &&
+    heldDeposits.length === 0 &&
+    !busyAction;
+
   const routeLabel = `${room.origin} → ${room.destination}`;
   const hostPayoutAccountMasked =
     room.settlement?.hostPayoutAccountMasked ??
     generateMockHostPayoutAccount(room.id);
 
-  const callSettlementApi = async (body: Record<string, unknown>) => {
-    const response = await fetch(
-      `/api/rooms/${encodeURIComponent(room.id)}/settlement`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
+  const callSettlementApi = async (
+    actionKey: string,
+    body: Record<string, unknown>
+  ) => {
+    setBusyAction(actionKey);
+    try {
+      const response = await fetch(
+        `/api/rooms/${encodeURIComponent(room.id)}/settlement`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        }
+      );
+
+      const payload = (await response.json().catch(() => null)) as {
+        ok?: boolean;
+        room?: RoomDTO;
+        message?: string;
+      } | null;
+
+      if (!response.ok || !payload?.ok || !payload.room) {
+        const msg = payload?.message ?? "정산 단계 처리 중 오류가 발생했습니다.";
+        showToast(msg, "warning");
+        throw new Error(msg);
       }
-    );
 
-    const payload = (await response.json().catch(() => null)) as {
-      ok?: boolean;
-      room?: RoomDTO;
-      message?: string;
-    } | null;
-
-    if (!response.ok || !payload?.ok || !payload.room) {
-      const msg = payload?.message ?? "정산 단계 처리 중 오류가 발생했습니다.";
-      showToast(msg, "warning");
-      throw new Error(msg);
+      onRoomUpdated(payload.room);
+      return payload.room;
+    } finally {
+      setBusyAction(null);
     }
+  };
 
-    onRoomUpdated(payload.room);
-    return payload.room;
+  const handleLockRoom = async () => {
+    if (busyAction) return;
+    try {
+      const updated = await callSettlementApi("lock_room", {
+        action: "lock_room",
+        userId: currentUserId,
+      });
+      showToast(
+        `현재 ${updated.currentCount}명으로 모집이 마감되었습니다! 이제 120% 안심 예치를 진행할 수 있습니다.`,
+        "success"
+      );
+    } catch {
+      // toast handled
+    }
+  };
+
+  const handleReopenRoom = async () => {
+    if (busyAction) return;
+    try {
+      await callSettlementApi("reopen_room", {
+        action: "reopen_room",
+        userId: currentUserId,
+        nextMaxCapacity: 4,
+      });
+      showToast("추가 탑승자를 받을 수 있도록 모집을 다시 열었습니다.", "success");
+    } catch {
+      // toast handled
+    }
   };
 
   const handleSelectMode = async (nextMode: SettlementMode) => {
     if (!canSwitchMode || nextMode === mode) return;
-    setSwitchingMode(true);
     try {
-      await callSettlementApi({
+      await callSettlementApi("select_mode", {
         action: "select_mode",
         userId: currentUserId,
         mode: nextMode,
@@ -148,14 +231,12 @@ export function SettlementFlowCard({
         "success"
       );
     } catch {
-      // callSettlementApi가 이미 경고 토스트를 노출합니다.
-    } finally {
-      setSwitchingMode(false);
+      // toast handled
     }
   };
 
   const handlePayMyDeposit = async () => {
-    const updated = await callSettlementApi({
+    const updated = await callSettlementApi("pay_deposit", {
       action: "pay_deposit",
       userId: currentUserId,
     });
@@ -165,29 +246,45 @@ export function SettlementFlowCard({
         ? "동승자 전원 120% 안심 예치 완료! 이제 방장님 본인 카드로 결제해 주세요."
         : nextStage === "VIRTUAL_CARD_ISSUED"
           ? "전원 120% 예치 완료! 방장용 1회용 가상카드가 즉시 발급되었습니다."
-          : "내 120% 안심 예치금이 에스크로에 보관되었습니다.",
+          : "내 120% 안심 예치금이 에스크로 원장에 안전 보관되었습니다.",
       "success"
     );
   };
 
-  const handleDemoCompleteAllDeposits = async () => {
-    if (demoCompleting) return;
-    setDemoCompleting(true);
+  const handleCancelSettlement = async (reopenRecruiting = false) => {
+    if (busyAction) return;
     try {
-      const updated = await callSettlementApi({
+      await callSettlementApi("cancel_settlement", {
+        action: "cancel_settlement",
+        userId: currentUserId,
+        reopenRecruiting,
+      });
+      showToast(
+        reopenRecruiting
+          ? "기존 예치금이 100% 자동 환불되었고 추가 모집이 다시 열렸습니다."
+          : "예치·운행이 취소되어 기존 예치금 전액이 100% 자동 환불되었습니다.",
+        "success"
+      );
+    } catch {
+      // toast handled
+    }
+  };
+
+  const handleDemoCompleteAllDeposits = async () => {
+    if (busyAction) return;
+    try {
+      const updated = await callSettlementApi("demo_complete_all_deposits", {
         action: "demo_complete_all_deposits",
         userId: currentUserId,
       });
       showToast(
         updated.settlement?.mode === "HOST_CARD_ESCROW"
-          ? `동승자 ${passengerCount}명 120% 안심 예치 완료! 방장 본인카드 결제 단계로 전환됐습니다.`
-          : "전원 120% 예치 완료! 1회용 가상카드가 즉시 발급되었습니다.",
+          ? "[시연] 동승자 전원 120% 예치 완료! 방장 본인카드 결제 단계로 전환됐습니다."
+          : "[시연] 전원 120% 예치 완료! 1회용 가상카드가 발급되었습니다.",
         "success"
       );
     } catch {
-      // 오류 토스트는 callSettlementApi에서 표시
-    } finally {
-      setDemoCompleting(false);
+      // toast handled
     }
   };
 
@@ -195,7 +292,7 @@ export function SettlementFlowCard({
     actualFare: number;
     ocrScenarioLabel: string;
   }) => {
-    await callSettlementApi({
+    await callSettlementApi("submit_ocr_receipt", {
       action: "submit_ocr_receipt",
       userId: currentUserId,
       actualFare: params.actualFare,
@@ -204,22 +301,21 @@ export function SettlementFlowCard({
     showToast(
       isHostEscrow
         ? "영수증 OCR 검증 완료! 방장 계좌 자동 입금 및 동승자 차액 환급이 완료되었습니다."
-        : "영수증 OCR 검증 완료! 기존 결제 취소 및 실요금 1/N 차액 환급이 완료되었습니다.",
+        : "영수증 OCR 검증 완료! 실요금 1/N 정산 및 차액 환급이 완료되었습니다.",
       "success"
     );
   };
 
   const handleResetDemo = async () => {
-    if (resetting) return;
-    setResetting(true);
+    if (busyAction) return;
     try {
-      await callSettlementApi({
+      await callSettlementApi("reset_demo", {
         action: "reset_demo",
         userId: currentUserId,
       });
       showToast("결제·정산 및 매너 평가 시연 상태를 처음으로 초기화했습니다.");
-    } finally {
-      setResetting(false);
+    } catch {
+      // toast handled
     }
   };
 
@@ -236,12 +332,12 @@ export function SettlementFlowCard({
               </h3>
               <span className="inline-flex items-center gap-1 rounded-full bg-sand-100 px-2.5 py-0.5 text-[10px] font-semibold text-ink-500">
                 <Lock className="h-2.5 w-2.5" />
-                시연용 모의 금융 · 개인정보 미저장
+                원장 기반 무오차 정산 · 시연용 모의 금융
               </span>
             </div>
             <p className="mt-1 text-xs text-ink-500">
-              카카오 T 본인카드 자동정산 · 1회용 가상카드 중 택시앱에 맞게
-              선택하는 무먹튀 정산 파이프라인
+              인원 확정 후 1/N 예치 단가를 고정하고, 이탈 시 100% 자동 환불로
+              돈 꼬임을 원천 차단합니다
             </p>
           </div>
 
@@ -275,319 +371,492 @@ export function SettlementFlowCard({
           </ol>
         </div>
 
-        {/* STAGE 0 / 1: IDLE 또는 120% 예치 진행 중 */}
-        {(stage === "IDLE" || stage === "DEPOSIT_COLLECTING") && (
+        {/* 최근 정산/환불 이벤트 배너 */}
+        {room.settlement?.lastEventNotice && stage !== "SETTLED" && (
+          <div className="mb-4 flex items-start gap-2 rounded-2xl border border-accent-blue/20 bg-accent-blue/5 px-4 py-3 text-xs text-ink-850">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-accent-blue" />
+            <span>{room.settlement.lastEventNotice}</span>
+          </div>
+        )}
+
+        {/* STAGE 0: 모집 중(RECRUITING) — Lock-Before-Pay 인원 확정 게이트 */}
+        {isRecruiting && (
           <div className="space-y-4">
-            {/* 방장 선택형 에스크로 투트랙 세그먼트 전환 탭 */}
-            <div className="rounded-2xl border border-sand-200/80 bg-sand-50/80 p-3">
-              <div className="mb-2 flex flex-wrap items-center justify-between gap-2 px-1">
-                <span className="text-[11px] font-bold text-ink-700">
-                  정산 트랙 선택{" "}
-                  <span className="font-medium text-ink-400">
-                    {canSwitchMode
-                      ? "(방장 선택 · 예치 시작 전 자유 전환)"
-                      : stage === "DEPOSIT_COLLECTING"
-                        ? "(예치 진행 중 전환 잠금)"
-                        : "(방장이 선택한 정산 방식)"}
-                  </span>
-                </span>
-                {switchingMode && (
-                  <span className="inline-flex items-center gap-1 text-[11px] text-ink-500">
-                    <Loader2 className="h-3 w-3 animate-spin" />
-                    전환 중...
-                  </span>
-                )}
-              </div>
-
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                <button
-                  type="button"
-                  disabled={!canSwitchMode}
-                  onClick={() => void handleSelectMode("HOST_CARD_ESCROW")}
-                  className={cn(
-                    "flex items-start gap-3 rounded-2xl border p-3.5 text-left transition",
-                    isHostEscrow
-                      ? "border-ink-900 bg-white shadow-bento"
-                      : "border-transparent bg-white/60 text-ink-500 hover:border-sand-300 hover:bg-white",
-                    !canSwitchMode && !isHostEscrow && "cursor-not-allowed opacity-55"
-                  )}
-                >
-                  <div
-                    className={cn(
-                      "flex h-9 w-9 shrink-0 items-center justify-center rounded-xl",
-                      isHostEscrow
-                        ? "bg-emerald-600 text-white"
-                        : "bg-sand-100 text-ink-500"
-                    )}
-                  >
-                    <Landmark className="h-4 w-4" />
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-xs font-bold text-ink-900">
-                        방장 본인카드 · 계좌 자동정산
-                      </span>
-                      <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
-                        추천 · 카카오 T
-                      </span>
-                    </div>
-                    <p className="mt-1 text-[11px] leading-snug text-ink-500">
-                      동승자만 120% 예치(방장 선결제 0원) → 영수증 확인 시 방장
-                      계좌 즉시 입금
-                    </p>
-                  </div>
-                </button>
-
-                <button
-                  type="button"
-                  disabled={!canSwitchMode}
-                  onClick={() => void handleSelectMode("VIRTUAL_CARD")}
-                  className={cn(
-                    "flex items-start gap-3 rounded-2xl border p-3.5 text-left transition",
-                    !isHostEscrow
-                      ? "border-ink-900 bg-white shadow-bento"
-                      : "border-transparent bg-white/60 text-ink-500 hover:border-sand-300 hover:bg-white",
-                    !canSwitchMode && isHostEscrow && "cursor-not-allowed opacity-55"
-                  )}
-                >
-                  <div
-                    className={cn(
-                      "flex h-9 w-9 shrink-0 items-center justify-center rounded-xl",
-                      !isHostEscrow
-                        ? "bg-ink-900 text-white"
-                        : "bg-sand-100 text-ink-500"
-                    )}
-                  >
-                    <CreditCard className="h-4 w-4" />
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-xs font-bold text-ink-900">
-                        1회용 가상카드 발급
-                      </span>
-                      <span className="rounded-full bg-sand-200/80 px-2 py-0.5 text-[10px] font-semibold text-ink-700">
-                        우버·타다 등
-                      </span>
-                    </div>
-                    <p className="mt-1 text-[11px] leading-snug text-ink-500">
-                      방장 포함 전원 120% 예치 → 1회용 가상카드 번호 복사 결제 →
-                      차액 자동 환급
-                    </p>
-                  </div>
-                </button>
-              </div>
-            </div>
-
             <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
               <div className="flex flex-col justify-between rounded-2xl border border-sand-200/90 bg-sand-50 p-5 lg:col-span-2">
                 <div>
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="inline-flex items-center gap-1.5 text-xs font-bold text-ink-900">
-                      <Wallet className="h-4 w-4 text-accent-blue" />
-                      {isHostEscrow
-                        ? "STEP 1. 동승자 120% 안심 예치 (방장 선결제 0원)"
-                        : "STEP 1. 전원 120% 사전 예치"}
+                      <Users className="h-4 w-4 text-accent-blue" />
+                      STEP 1. 출발 인원 확정 (모집 마감 후 예치 시작)
                     </span>
                     <span className="tnum rounded-full border border-sand-200 bg-white px-2.5 py-0.5 text-[11px] font-semibold text-ink-700">
-                      {isHostEscrow ? "동승자 예치 " : "예치 완료 "}
-                      {paidRequiredCount} / {requiredPayerCount}명
+                      현재 {room.currentCount} / 최대 {room.maxCapacity}명
                     </span>
                   </div>
 
-                  <p className="mt-2 text-xs leading-relaxed text-ink-600">
-                    {isHostEscrow ? (
-                      <>
-                        예상 택시비{" "}
-                        <strong className="tnum text-ink-900">
-                          {room.estimatedFare.toLocaleString("ko-KR")}원
-                        </strong>{" "}
-                        기준, 동승자 각자 120%(
-                        <strong className="tnum text-accent-blue">
-                          1인 {preDepositPerPerson.toLocaleString("ko-KR")}원
-                        </strong>
-                        )만 안심 에스크로에 예치합니다. 방장은 이중 결제 없이{" "}
-                        <strong className="text-ink-900">
-                          본인 카드로 결제
-                        </strong>
-                        한 뒤 영수증을 스캔하면 동승자 몫이 계좌(
-                        <span className="tnum font-medium text-ink-850">
-                          {hostPayoutAccountMasked}
-                        </span>
-                        )로 자동 입금됩니다.
-                      </>
-                    ) : (
-                      <>
-                        예상 택시비{" "}
-                        <strong className="tnum text-ink-900">
-                          {room.estimatedFare.toLocaleString("ko-KR")}원
-                        </strong>
-                        에 20% 여유분을 더한{" "}
-                        <strong className="tnum text-ink-900">
-                          총 {preDepositTotal.toLocaleString("ko-KR")}원
-                        </strong>
-                        을 전원 균등 예치(1인{" "}
-                        <strong className="tnum text-accent-blue">
-                          {preDepositPerPerson.toLocaleString("ko-KR")}원
-                        </strong>
-                        )하면 방장 화면에 1회용 가상카드가 즉시 발급됩니다.
-                      </>
-                    )}
+                  <p className="mt-2.5 text-xs leading-relaxed text-ink-600">
+                    정확한 1/N 금액 계산과 결제 꼬임 방지를 위해{" "}
+                    <strong className="text-ink-900">
+                      인원이 확정된 뒤에만 120% 안심 예치
+                    </strong>
+                    가 열립니다. 최대 {room.maxCapacity}명 방이더라도{" "}
+                    <strong className="text-ink-900">
+                      2명 이상 모이면 언제든 지금 인원으로 조기 마감
+                    </strong>
+                    하고 바로 출발할 수 있어요!
                   </p>
-
-                  {/* 멤버별 예치 현황 칩 */}
-                  <div className="mt-3.5 flex flex-wrap gap-1.5">
-                    {room.members.map((member) => {
-                      const isHostSkip =
-                        isHostEscrow && member.userId === room.hostId;
-                      const paid = paidUserIds.includes(member.userId);
-                      return (
-                        <span
-                          key={member.userId}
-                          className={cn(
-                            "inline-flex items-center gap-1 rounded-xl border px-2.5 py-1 text-[11px] font-medium",
-                            isHostSkip
-                              ? "border-accent-blue/30 bg-accent-blue/5 text-accent-blue"
-                              : paid
-                                ? "border-emerald-200 bg-emerald-50 text-emerald-800"
-                                : "border-sand-200 bg-white text-ink-500"
-                          )}
-                        >
-                          {isHostSkip ? (
-                            <Landmark className="h-3 w-3" />
-                          ) : paid ? (
-                            <Check className="h-3 w-3 text-emerald-600" />
-                          ) : (
-                            <span className="h-1.5 w-1.5 rounded-full bg-sand-400" />
-                          )}
-                          <span>{member.nickname}</span>
-                          <span className="text-[10px]">
-                            {isHostSkip
-                              ? "본인카드(선결제 0원)"
-                              : paid
-                                ? "예치완료"
-                                : "대기중"}
-                          </span>
-                        </span>
-                      );
-                    })}
-                  </div>
                 </div>
 
-                <div className="mt-5 flex flex-wrap items-center gap-2">
-                  {!isMember ? (
-                    <span className="rounded-xl border border-sand-200 bg-white px-3.5 py-2.5 text-xs font-medium text-ink-500">
-                      상단에서 먼저 택시팟에 참여하면 120% 안심 정산을 체험할 수
-                      있어요.
-                    </span>
-                  ) : isHostEscrow && isHost ? (
-                    <>
-                      <button
-                        type="button"
-                        disabled={demoCompleting || passengerCount === 0}
-                        onClick={() => void handleDemoCompleteAllDeposits()}
-                        className="inline-flex items-center justify-center gap-2 rounded-2xl bg-ink-900 px-5 py-3 text-xs font-semibold text-white shadow-sm transition hover:bg-ink-700 active:scale-[0.98] disabled:cursor-not-allowed disabled:bg-sand-300 disabled:text-ink-500"
-                      >
-                        {demoCompleting ? (
-                          <Loader2 className="h-4 w-4 animate-spin" />
-                        ) : (
-                          <Sparkles className="h-4 w-4" />
-                        )}
-                        <span>
-                          {passengerCount === 0
-                            ? "동승자 합류 후 예치 시연 가능 (하단 자동 채우기)"
-                            : demoCompleting
-                              ? "동승자 안심 예치 처리 중..."
-                              : `발표 시연용 · 동승자 ${passengerCount}명 120% 예치 일괄 완료`}
-                        </span>
-                      </button>
-                      <span className="text-[11px] text-ink-500">
-                        방장 선결제 0원 · 동승자 예치 완료 시 본인카드 결제 단계로
-                        전환
-                      </span>
-                    </>
-                  ) : (
+                <div className="mt-5 flex flex-wrap items-center gap-2.5">
+                  {isHost ? (
                     <button
                       type="button"
-                      onClick={() => setPgOpen(true)}
-                      className="inline-flex items-center justify-center gap-2 rounded-2xl bg-ink-900 px-5 py-3 text-xs font-semibold text-white shadow-sm transition hover:bg-ink-700 active:scale-[0.98]"
+                      disabled={
+                        room.members.length < 2 || busyAction === "lock_room"
+                      }
+                      onClick={() => void handleLockRoom()}
+                      className="inline-flex items-center justify-center gap-2 rounded-2xl bg-ink-900 px-5 py-3 text-xs font-semibold text-white shadow-sm transition hover:bg-ink-700 active:scale-[0.98] disabled:cursor-not-allowed disabled:bg-sand-300 disabled:text-ink-500"
                     >
-                      <CreditCard className="h-4 w-4" />
+                      {busyAction === "lock_room" ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <Lock className="h-4 w-4" />
+                      )}
                       <span>
-                        {hasMyDeposit
-                          ? "모의 PG 열기 (전원 일괄 시연 가능)"
-                          : `120% 모의 선결제 (${preDepositPerPerson.toLocaleString("ko-KR")}원)`}
+                        {room.members.length < 2
+                          ? "최소 2명 이상 모여야 모집 마감 가능"
+                          : `현재 ${room.members.length}명으로 모집 마감 & 정산 시작`}
                       </span>
                     </button>
+                  ) : (
+                    <span className="inline-flex items-center gap-1.5 rounded-xl border border-sand-200 bg-white px-4 py-2.5 text-xs font-medium text-ink-600">
+                      <Lock className="h-3.5 w-3.5 text-ink-400" />
+                      만석이 되거나 방장이 모집을 마감하면 120% 예치 버튼이
+                      자동으로 활성화됩니다.
+                    </span>
                   )}
                 </div>
               </div>
 
-              {/* 우측 리스크 헷징 요약 */}
               <div className="rounded-2xl border border-sand-200/80 bg-white p-5">
                 <p className="flex items-center gap-1.5 text-xs font-bold text-ink-900">
-                  <Sparkles className="h-3.5 w-3.5 text-accent-amber" />
-                  {isHostEscrow
-                    ? "카카오 T · 웹앱에 완벽한 이유"
-                    : "왜 120% 가상카드 방식인가요?"}
+                  <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
+                  왜 인원 마감 후 결제하나요?
                 </p>
                 <ul className="mt-3 space-y-2 text-[11px] leading-relaxed text-ink-500">
-                  {isHostEscrow ? (
-                    <>
-                      <li>
-                        <strong className="text-ink-850">
-                          본인 명의 제약 해결:
-                        </strong>{" "}
-                        카카오 T에 이미 등록된 방장 본인 카드로 그대로 결제
-                      </li>
-                      <li>
-                        <strong className="text-ink-850">
-                          이중 결제·먹튀 ZERO:
-                        </strong>{" "}
-                        방장 선결제 0원, 동승자는 120% 에스크로로 먹튀 원천 차단
-                      </li>
-                      <li>
-                        <strong className="text-ink-850">
-                          양방향 24시간 보호:
-                        </strong>{" "}
-                        영수증 미제출 시 동승자 예치금 100% 자동 취소·환불
-                      </li>
-                    </>
-                  ) : (
-                    <>
-                      <li>
-                        <strong className="text-ink-850">
-                          노쇼·먹튀 원천 차단:
-                        </strong>{" "}
-                        탑승 전 사전 예치로 하차 후 잠수 불가
-                      </li>
-                      <li>
-                        <strong className="text-ink-850">
-                          방장 사비 부담 0원:
-                        </strong>{" "}
-                        우버·타다 등 카드번호 입력 가능 앱에서 1회용 카드로 결제
-                      </li>
-                      <li>
-                        <strong className="text-ink-850">
-                          금액 조작 불가:
-                        </strong>{" "}
-                        AI 영수증 OCR로 실결제액 자동 정산 및 차액 환급
-                      </li>
-                    </>
-                  )}
+                  <li>
+                    <strong className="text-ink-850">
+                      미결제자 끼어들기 차단:
+                    </strong>{" "}
+                    마감 후에는 추가 입장이 잠겨 예치금이 꼬이지 않습니다
+                  </li>
+                  <li>
+                    <strong className="text-ink-850">
+                      2~3명 유연한 출발:
+                    </strong>{" "}
+                    4인 방이어도 3명이 합의하면 즉시 마감 후 출발 가능
+                  </li>
+                  <li>
+                    <strong className="text-ink-850">
+                      이탈 시 100% 환불:
+                    </strong>{" "}
+                    예치 중 누가 나가도 기예치금 전액 자동 환불 후 초기화
+                  </li>
                 </ul>
               </div>
             </div>
           </div>
         )}
 
+        {/* STAGE 1: 인원 확정 완료(MATCHED) & IDLE / DEPOSIT_COLLECTING */}
+        {!isRecruiting &&
+          (stage === "IDLE" || stage === "DEPOSIT_COLLECTING") && (
+            <div className="space-y-4">
+              {/* 방장 선택형 에스크로 투트랙 세그먼트 전환 탭 */}
+              <div className="rounded-2xl border border-sand-200/80 bg-sand-50/80 p-3">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2 px-1">
+                  <span className="text-[11px] font-bold text-ink-700">
+                    정산 트랙 선택{" "}
+                    <span className="font-medium text-ink-400">
+                      {canSwitchMode
+                        ? "(방장 선택 · 첫 예치 전 자유 전환)"
+                        : heldDeposits.length > 0
+                          ? "(예치 진행 중 트랙 잠금)"
+                          : "(방장이 선택한 정산 방식)"}
+                    </span>
+                  </span>
+                  {busyAction === "select_mode" && (
+                    <span className="inline-flex items-center gap-1 text-[11px] text-ink-500">
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      전환 중...
+                    </span>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    disabled={!canSwitchMode}
+                    onClick={() => void handleSelectMode("HOST_CARD_ESCROW")}
+                    className={cn(
+                      "flex items-start gap-3 rounded-2xl border p-3.5 text-left transition",
+                      isHostEscrow
+                        ? "border-ink-900 bg-white shadow-bento"
+                        : "border-transparent bg-white/60 text-ink-500 hover:border-sand-300 hover:bg-white",
+                      !canSwitchMode &&
+                        !isHostEscrow &&
+                        "cursor-not-allowed opacity-55"
+                    )}
+                  >
+                    <div
+                      className={cn(
+                        "flex h-9 w-9 shrink-0 items-center justify-center rounded-xl",
+                        isHostEscrow
+                          ? "bg-emerald-600 text-white"
+                          : "bg-sand-100 text-ink-500"
+                      )}
+                    >
+                      <Landmark className="h-4 w-4" />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-xs font-bold text-ink-900">
+                          방장 본인카드 · 계좌 자동정산
+                        </span>
+                        <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
+                          추천 · 카카오 T
+                        </span>
+                      </div>
+                      <p className="mt-1 text-[11px] leading-snug text-ink-500">
+                        동승자만 120% 예치(방장 선결제 0원) → 영수증 확인 시
+                        방장 계좌 즉시 입금
+                      </p>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={!canSwitchMode}
+                    onClick={() => void handleSelectMode("VIRTUAL_CARD")}
+                    className={cn(
+                      "flex items-start gap-3 rounded-2xl border p-3.5 text-left transition",
+                      !isHostEscrow
+                        ? "border-ink-900 bg-white shadow-bento"
+                        : "border-transparent bg-white/60 text-ink-500 hover:border-sand-300 hover:bg-white",
+                      !canSwitchMode &&
+                        isHostEscrow &&
+                        "cursor-not-allowed opacity-55"
+                    )}
+                  >
+                    <div
+                      className={cn(
+                        "flex h-9 w-9 shrink-0 items-center justify-center rounded-xl",
+                        !isHostEscrow
+                          ? "bg-ink-900 text-white"
+                          : "bg-sand-100 text-ink-500"
+                      )}
+                    >
+                      <CreditCard className="h-4 w-4" />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-xs font-bold text-ink-900">
+                          1회용 가상카드 발급
+                        </span>
+                        <span className="rounded-full bg-sand-200/80 px-2 py-0.5 text-[10px] font-semibold text-ink-700">
+                          우버·타다 등
+                        </span>
+                      </div>
+                      <p className="mt-1 text-[11px] leading-snug text-ink-500">
+                        방장 포함 전원 120% 예치 → 1회용 가상카드 번호 복사 결제
+                        → 차액 자동 환급
+                      </p>
+                    </div>
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+                <div className="flex flex-col justify-between rounded-2xl border border-sand-200/90 bg-sand-50 p-5 lg:col-span-2">
+                  <div>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-bold text-ink-900">
+                        <Wallet className="h-4 w-4 text-accent-blue" />
+                        {isHostEscrow
+                          ? `STEP 2. 동승자 120% 안심 예치 (${lockedMemberCount}인 확정 · 방장 선결제 0원)`
+                          : `STEP 2. 전원 120% 사전 예치 (${lockedMemberCount}인 확정)`}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="tnum rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-bold text-emerald-800">
+                          실보관 {collectedEscrowAmount.toLocaleString("ko-KR")}
+                          원
+                        </span>
+                        <span className="tnum rounded-full border border-sand-200 bg-white px-2.5 py-0.5 text-[11px] font-semibold text-ink-700">
+                          {paidRequiredCount} / {requiredPayerIds.length}명 완료
+                        </span>
+                      </div>
+                    </div>
+
+                    <p className="mt-2 text-xs leading-relaxed text-ink-600">
+                      {isHostEscrow ? (
+                        <>
+                          확정 인원{" "}
+                          <strong className="text-ink-900">
+                            {lockedMemberCount}명
+                          </strong>{" "}
+                          기준 동승자 1인 예치금은{" "}
+                          <strong className="tnum text-accent-blue">
+                            {preDepositPerPerson.toLocaleString("ko-KR")}원
+                          </strong>
+                          입니다.{" "}
+                          {unpaidMembers.length > 0 ? (
+                            <>
+                              미예치 인원(
+                              <strong className="text-ink-900">
+                                {unpaidMembers
+                                  .map((m) => m.nickname)
+                                  .join(", ")}
+                              </strong>
+                              )까지 모두 예치하면 방장님 본인카드 결제 단계로
+                              넘어갑니다.
+                            </>
+                          ) : null}
+                        </>
+                      ) : (
+                        <>
+                          확정 인원{" "}
+                          <strong className="text-ink-900">
+                            {lockedMemberCount}명
+                          </strong>{" "}
+                          전원이{" "}
+                          <strong className="tnum text-accent-blue">
+                            1인 {preDepositPerPerson.toLocaleString("ko-KR")}원
+                          </strong>
+                          (총 {preDepositTotal.toLocaleString("ko-KR")}원)을
+                          예치하면 방장 화면에 1회용 가상카드가 발급됩니다.
+                        </>
+                      )}
+                    </p>
+
+                    {/* 멤버별 실제 원장(HELD) 기준 예치 현황 칩 */}
+                    <div className="mt-3.5 flex flex-wrap gap-1.5">
+                      {room.members.map((member) => {
+                        const isHostSkip =
+                          isHostEscrow && member.userId === room.hostId;
+                        const paid = heldUserIds.has(member.userId);
+                        return (
+                          <span
+                            key={member.userId}
+                            className={cn(
+                              "inline-flex items-center gap-1 rounded-xl border px-2.5 py-1 text-[11px] font-medium",
+                              isHostSkip
+                                ? "border-accent-blue/30 bg-accent-blue/5 text-accent-blue"
+                                : paid
+                                  ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                                  : "border-sand-200 bg-white text-ink-500"
+                            )}
+                          >
+                            {isHostSkip ? (
+                              <Landmark className="h-3 w-3" />
+                            ) : paid ? (
+                              <Check className="h-3 w-3 text-emerald-600" />
+                            ) : (
+                              <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
+                            )}
+                            <span>{member.nickname}</span>
+                            <span className="tnum text-[10px]">
+                              {isHostSkip
+                                ? "방장(선결제 0원)"
+                                : paid
+                                  ? `${preDepositPerPerson.toLocaleString("ko-KR")}원 보관`
+                                  : "미예치"}
+                            </span>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* 실사용 메인 액션 영역 (시연 단축 버튼과 100% 분리!) */}
+                  <div className="mt-5 flex flex-wrap items-center gap-2">
+                    {!isMember ? (
+                      <span className="rounded-xl border border-sand-200 bg-white px-3.5 py-2.5 text-xs font-medium text-ink-500">
+                        모집이 마감된 택시팟의 정산 현황입니다.
+                      </span>
+                    ) : isHostEscrow && isHost ? (
+                      <div className="flex w-full flex-wrap items-center justify-between gap-2 rounded-2xl border border-accent-blue/25 bg-white px-4 py-3">
+                        <div className="text-xs">
+                          <p className="font-bold text-ink-900">
+                            방장님은 아직 결제하지 마세요! (선결제 0원)
+                          </p>
+                          <p className="mt-0.5 text-[11px] text-ink-500">
+                            {unpaidMembers.length > 0
+                              ? `${unpaidMembers.map((m) => m.nickname).join(", ")}님의 120% 예치가 완료되면 결제 안내가 뜹니다.`
+                              : "동승자 예치 확인 중입니다."}
+                          </p>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {stage === "IDLE" &&
+                            heldDeposits.length === 0 &&
+                            room.members.length < 4 && (
+                              <button
+                                type="button"
+                                disabled={Boolean(busyAction)}
+                                onClick={() => void handleReopenRoom()}
+                                className="inline-flex items-center gap-1 rounded-xl border border-sand-300 bg-sand-50 px-3 py-1.5 text-[11px] font-semibold text-ink-700 transition hover:bg-sand-100 disabled:opacity-50"
+                              >
+                                <Unlock className="h-3 w-3" />
+                                <span>모집 다시 열기</span>
+                              </button>
+                            )}
+                          {heldDeposits.length > 0 && (
+                            <button
+                              type="button"
+                              disabled={Boolean(busyAction)}
+                              onClick={() => void handleCancelSettlement(false)}
+                              className="inline-flex items-center gap-1 rounded-xl border border-accent-amber/40 bg-accent-amber/5 px-3 py-1.5 text-[11px] font-semibold text-accent-amber transition hover:bg-accent-amber/10 disabled:opacity-50"
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                              <span>예치 취소 · 전원 100% 환불</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ) : isMyPaymentRequired && !hasMyHeldDeposit ? (
+                      <button
+                        type="button"
+                        disabled={Boolean(busyAction)}
+                        onClick={() => setPgOpen(true)}
+                        className="inline-flex items-center justify-center gap-2 rounded-2xl bg-ink-900 px-5 py-3 text-xs font-semibold text-white shadow-sm transition hover:bg-ink-700 active:scale-[0.98] disabled:opacity-50"
+                      >
+                        <CreditCard className="h-4 w-4" />
+                        <span>
+                          내 예치금{" "}
+                          {preDepositPerPerson.toLocaleString("ko-KR")}원 안심
+                          결제하기
+                        </span>
+                      </button>
+                    ) : (
+                      <div className="flex w-full flex-wrap items-center justify-between gap-2 rounded-2xl border border-emerald-200 bg-emerald-50/70 px-4 py-3 text-xs text-emerald-900">
+                        <span className="inline-flex items-center gap-1.5 font-semibold">
+                          <Check className="h-4 w-4 text-emerald-600" />내
+                          예치금 {preDepositPerPerson.toLocaleString("ko-KR")}원
+                          에스크로 보관 중 · 나머지 인원 대기 중
+                        </span>
+                        <span className="text-[11px] text-emerald-700">
+                          지금 방을 나가면 100% 자동 환불됩니다
+                        </span>
+                      </div>
+                    )}
+
+                    {/* 트랙 2에서 방장용 보조 제어(모집 재개 / 예치 취소) */}
+                    {!isHostEscrow && isHost && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {stage === "IDLE" &&
+                          heldDeposits.length === 0 &&
+                          room.members.length < 4 && (
+                            <button
+                              type="button"
+                              disabled={Boolean(busyAction)}
+                              onClick={() => void handleReopenRoom()}
+                              className="inline-flex items-center gap-1 rounded-xl border border-sand-300 bg-white px-3 py-2 text-[11px] font-semibold text-ink-700 transition hover:bg-sand-50 disabled:opacity-50"
+                            >
+                              <Unlock className="h-3 w-3" />
+                              <span>모집 다시 열기</span>
+                            </button>
+                          )}
+                        {heldDeposits.length > 0 && (
+                          <button
+                            type="button"
+                            disabled={Boolean(busyAction)}
+                            onClick={() => void handleCancelSettlement(false)}
+                            className="inline-flex items-center gap-1 rounded-xl border border-accent-amber/40 bg-white px-3 py-2 text-[11px] font-semibold text-accent-amber transition hover:bg-accent-amber/5 disabled:opacity-50"
+                          >
+                            <RotateCcw className="h-3 w-3" />
+                            <span>예치 취소 · 전원 100% 환불</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* 우측 리스크 헷징 & 이탈 환불 규칙 요약 */}
+                <div className="rounded-2xl border border-sand-200/80 bg-white p-5">
+                  <p className="flex items-center gap-1.5 text-xs font-bold text-ink-900">
+                    <Sparkles className="h-3.5 w-3.5 text-accent-amber" />
+                    돈 꼬임 방지 안전 규칙
+                  </p>
+                  <ul className="mt-3 space-y-2 text-[11px] leading-relaxed text-ink-500">
+                    <li>
+                      <strong className="text-ink-850">
+                        예치 중 이탈 시 자동 환불:
+                      </strong>{" "}
+                      누구든 나가면 기존 예치금 100% 환불 후 안전 초기화
+                    </li>
+                    <li>
+                      <strong className="text-ink-850">
+                        전원 완료 후 임의 이탈 잠금:
+                      </strong>{" "}
+                      탑승 시작 후 먹튀 불가 (합의 취소 시 전원 환불)
+                    </li>
+                    <li>
+                      <strong className="text-ink-850">
+                        양방향 24시간 보호:
+                      </strong>{" "}
+                      영수증 미제출 시 동승자 예치금 100% 자동 취소·환불
+                    </li>
+                  </ul>
+                </div>
+              </div>
+
+              {/* 발표·단독 테스트용 도우미 (실사용 CTA와 완전 분리!) */}
+              {IS_DEMO_MODE && isMember && unpaidMembers.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-dashed border-sand-300 bg-sand-50/70 px-4 py-3 text-xs">
+                  <div className="flex items-center gap-2 text-ink-500">
+                    <Sparkles className="h-3.5 w-3.5 shrink-0 text-accent-blue" />
+                    <span className="text-[11px]">
+                      <strong className="text-ink-700">
+                        발표 · 단독 테스트 도우미
+                      </strong>{" "}
+                      — 여러 기기 없이 혼자 시연할 때만 미예치 인원(
+                      {unpaidMembers.map((m) => m.nickname).join(", ")})의 예치를
+                      일괄 완료합니다.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={Boolean(busyAction)}
+                    onClick={() => void handleDemoCompleteAllDeposits()}
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-accent-blue/35 bg-white px-3 py-1.5 text-[11px] font-semibold text-accent-blue transition hover:bg-accent-blue/5 disabled:opacity-50"
+                  >
+                    {busyAction === "demo_complete_all_deposits" ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Sparkles className="h-3 w-3" />
+                    )}
+                    <span>
+                      [시연 단축] 미예치자 {unpaidMembers.length}명 일괄 예치
+                    </span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
         {/* STAGE 2 / 3 (트랙 1): 동승자 에스크로 보관 완료 → 방장 본인카드 결제 */}
         {stage === "HOST_ESCROW_READY" && room.settlement && (
           <HostEscrowCardWidget
-            passengerCount={passengerCount}
-            preDepositPerPerson={room.settlement.preDepositPerPerson}
+            heldPayerCount={heldDeposits.length}
+            collectedEscrowAmount={collectedEscrowAmount}
+            preDepositPerPerson={preDepositPerPerson}
             hostPayoutAccountMasked={hostPayoutAccountMasked}
             isHost={isHost}
+            cancelling={busyAction === "cancel_settlement"}
             onOpenReceiptOcr={() => setOcrOpen(true)}
+            onCancelSettlement={() => handleCancelSettlement(false)}
           />
         )}
 
@@ -596,8 +865,11 @@ export function SettlementFlowCard({
           <VirtualCardWidget
             roomId={room.id}
             limitAmount={room.settlement.virtualCardLimit}
+            collectedEscrowAmount={collectedEscrowAmount}
             isHost={isHost}
+            cancelling={busyAction === "cancel_settlement"}
             onOpenReceiptOcr={() => setOcrOpen(true)}
+            onCancelSettlement={() => handleCancelSettlement(false)}
           />
         )}
 
@@ -608,25 +880,77 @@ export function SettlementFlowCard({
             settlement={room.settlement}
             currentUserId={currentUserId}
             isMember={isMember}
-            resetting={resetting}
+            resetting={busyAction === "reset_demo"}
             onResetDemo={handleResetDemo}
             onRoomUpdated={onRoomUpdated}
           />
         )}
+
+        {/* 투명한 개별 예치·환불 원장 이력 (환불/보관 건이 1건 이상일 때 표시) */}
+        {deposits.length > 0 && stage !== "SETTLED" && (
+          <div className="mt-4 rounded-2xl border border-sand-200/80 bg-white px-4 py-3">
+            <div className="mb-2 flex items-center justify-between text-[11px]">
+              <span className="inline-flex items-center gap-1.5 font-bold text-ink-700">
+                <ReceiptText className="h-3.5 w-3.5 text-ink-400" />
+                에스크로 입출금 원장 기록 ({deposits.length}건)
+              </span>
+              <span className="tnum font-semibold text-ink-500">
+                현재 실보관 {collectedEscrowAmount.toLocaleString("ko-KR")}원
+              </span>
+            </div>
+            <div className="space-y-1.5">
+              {deposits
+                .slice(-6)
+                .reverse()
+                .map((entry) => (
+                  <div
+                    key={entry.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-sand-50 px-3 py-1.5 text-[11px]"
+                  >
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={cn(
+                          "rounded-md px-1.5 py-0.5 text-[10px] font-bold",
+                          entry.status === "HELD"
+                            ? "bg-emerald-100 text-emerald-800"
+                            : entry.status === "REFUNDED"
+                              ? "bg-amber-100 text-amber-800"
+                              : "bg-accent-blue/15 text-accent-blue"
+                        )}
+                      >
+                        {entry.status === "HELD"
+                          ? "보관중"
+                          : entry.status === "REFUNDED"
+                            ? "전액환불"
+                            : "정산완료"}
+                      </span>
+                      <span className="font-semibold text-ink-850">
+                        {entry.nickname}
+                      </span>
+                      <span className="text-ink-500">{entry.note}</span>
+                    </div>
+                    <span className="tnum font-bold text-ink-900">
+                      {entry.status === "REFUNDED" ? "-" : "+"}
+                      {entry.amount.toLocaleString("ko-KR")}원
+                    </span>
+                  </div>
+                ))}
+            </div>
+          </div>
+        )}
       </BentoCard>
 
-      {/* 모의 PG 선결제 모달 */}
+      {/* 모의 PG 선결제 모달 (본인 결제 전용) */}
       <MockPgPaymentModal
         open={pgOpen}
         onClose={() => setPgOpen(false)}
         mode={mode}
         routeLabel={routeLabel}
-        memberCount={memberCount}
+        memberCount={lockedMemberCount}
         estimatedFare={room.estimatedFare}
         preDepositPerPerson={preDepositPerPerson}
         preDepositTotal={preDepositTotal}
         onConfirmMyDeposit={handlePayMyDeposit}
-        onConfirmDemoAllDeposits={handleDemoCompleteAllDeposits}
       />
 
       {/* 영수증 이미지 업로드 모의 OCR 모달 */}
@@ -636,7 +960,7 @@ export function SettlementFlowCard({
         mode={mode}
         routeLabel={routeLabel}
         estimatedFare={room.estimatedFare}
-        memberCount={memberCount}
+        memberCount={lockedMemberCount}
         onSubmitSettlement={handleSubmitOcrReceipt}
       />
     </>

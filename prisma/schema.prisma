@@ -70,21 +70,44 @@ enum SettlementStage {
   SETTLED
 }
 
+enum DepositStatus {
+  HELD
+  REFUNDED
+  SETTLED
+}
+
+type DepositLedgerEntry {
+  id        String
+  userId    String
+  nickname  String
+  amount    Int
+  status    DepositStatus
+  note      String
+  createdAt DateTime
+  updatedAt DateTime
+}
+
 type RoomSettlement {
-  mode                    SettlementMode  @default(HOST_CARD_ESCROW)
+  mode                    SettlementMode       @default(HOST_CARD_ESCROW)
   stage                   SettlementStage
+  lockedMemberCount       Int                  @default(0)
+  requiredPayerIds        String[]
   paidUserIds             String[]
+  deposits                DepositLedgerEntry[]
   preDepositTotal         Int
   preDepositPerPerson     Int
+  collectedEscrowAmount   Int                  @default(0)
   virtualCardLast4        String?
   virtualCardLimit        Int
   hostPayoutAccountMasked String?
-  hostPayoutAmount        Int             @default(0)
+  hostPayoutAmount        Int                  @default(0)
+  hostNetShare            Int                  @default(0)
   actualFare              Int?
   actualPerPerson         Int?
-  refundPerPerson         Int             @default(0)
-  extraChargePerPerson    Int             @default(0)
+  refundPerPerson         Int                  @default(0)
+  extraChargePerPerson    Int                  @default(0)
   ocrScenarioLabel        String?
+  lastEventNotice         String?
   settledAt               DateTime?
   updatedAt               DateTime
 }
