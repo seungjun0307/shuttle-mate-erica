@@ -1,0 +1,441 @@
+"use client";
+
+import { useEffect, useRef, useState, type ChangeEvent } from "react";
+import {
+  CheckCircle2,
+  FileImage,
+  Loader2,
+  Receipt,
+  ScanLine,
+  ShieldCheck,
+  Sparkles,
+  Upload,
+  X,
+} from "lucide-react";
+import {
+  buildReceiptOcrPresets,
+  calculateFinalSettlement,
+  validateReceiptFileMeta,
+  type ReceiptOcrPreset,
+} from "@/lib/settlement";
+import { cn } from "@/lib/cn";
+
+interface ReceiptOcrModalProps {
+  open: boolean;
+  onClose: () => void;
+  routeLabel: string;
+  estimatedFare: number;
+  memberCount: number;
+  onSubmitSettlement: (params: {
+    actualFare: number;
+    ocrScenarioLabel: string;
+  }) => Promise<void>;
+}
+
+export function ReceiptOcrModal({
+  open,
+  onClose,
+  routeLabel,
+  estimatedFare,
+  memberCount,
+  onSubmitSettlement,
+}: ReceiptOcrModalProps) {
+  const presets = buildReceiptOcrPresets(estimatedFare);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [selectedPreset, setSelectedPreset] = useState<ReceiptOcrPreset>(
+    presets[0]!
+  );
+  const [uploadedPreviewUrl, setUploadedPreviewUrl] = useState<string | null>(
+    null
+  );
+  const [uploadedFileName, setUploadedFileName] = useState<string | null>(null);
+  const [fileError, setFileError] = useState<string | null>(null);
+  const [scanning, setScanning] = useState(false);
+  const [scanned, setScanned] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+
+  // 브라우저 메모리 누수 방지: ObjectURL 정리
+  useEffect(() => {
+    return () => {
+      if (uploadedPreviewUrl) {
+        URL.revokeObjectURL(uploadedPreviewUrl);
+      }
+    };
+  }, [uploadedPreviewUrl]);
+
+  useEffect(() => {
+    if (!open) return;
+    const freshPresets = buildReceiptOcrPresets(estimatedFare);
+    setSelectedPreset(freshPresets[0]!);
+    setFileError(null);
+    setScanning(false);
+    setScanned(false);
+    setSubmitting(false);
+  }, [open, estimatedFare]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !submitting) onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, submitting, onClose]);
+
+  if (!open) return null;
+
+  const triggerScanAnimation = () => {
+    setScanned(false);
+    setScanning(true);
+    window.setTimeout(() => {
+      setScanning(false);
+      setScanned(true);
+    }, 950);
+  };
+
+  const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
+    setFileError(null);
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    const check = validateReceiptFileMeta({
+      type: file.type,
+      size: file.size,
+      name: file.name,
+    });
+
+    if (!check.ok) {
+      setFileError(check.error ?? "업로드할 수 없는 파일 형식입니다.");
+      return;
+    }
+
+    if (uploadedPreviewUrl) {
+      URL.revokeObjectURL(uploadedPreviewUrl);
+    }
+
+    const preview = URL.createObjectURL(file);
+    setUploadedPreviewUrl(preview);
+    setUploadedFileName(file.name);
+    triggerScanAnimation();
+  };
+
+  const handlePickPreset = (preset: ReceiptOcrPreset) => {
+    setFileError(null);
+    setSelectedPreset(preset);
+    triggerScanAnimation();
+  };
+
+  const calc = calculateFinalSettlement({
+    estimatedFare,
+    memberCount,
+    actualFare: selectedPreset.actualFare,
+  });
+
+  const handleConfirm = async () => {
+    if (submitting) return;
+    setSubmitting(true);
+    try {
+      const label = uploadedFileName
+        ? `업로드 영수증 OCR (${selectedPreset.title})`
+        : `${selectedPreset.title} · 모의 OCR (${selectedPreset.confidence}%)`;
+      await onSubmitSettlement({
+        actualFare: calc.actualFare,
+        ocrScenarioLabel: label,
+      });
+      onClose();
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="receipt-ocr-title"
+      className="fixed inset-0 z-50 flex items-end justify-center bg-ink-900/45 p-0 backdrop-blur-sm sm:items-center sm:p-4"
+      onClick={() => !submitting && onClose()}
+    >
+      <div
+        className="flex max-h-[90vh] w-full max-w-xl flex-col overflow-hidden rounded-t-3xl border border-sand-200 bg-white shadow-2xl animate-fade-up sm:rounded-3xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Header */}
+        <div className="flex items-start justify-between border-b border-sand-200/80 px-5 py-4 sm:px-6">
+          <div>
+            <div className="flex items-center gap-2">
+              <ScanLine className="h-4 w-4 text-accent-blue" />
+              <h2
+                id="receipt-ocr-title"
+                className="text-base font-bold tracking-ko-tight text-ink-900"
+              >
+                AI 영수증 OCR 자동 정산
+              </h2>
+              <span className="rounded-full bg-sand-100 px-2 py-0.5 text-[10px] font-semibold text-ink-500">
+                시연용 모의 OCR
+              </span>
+            </div>
+            <p className="mt-0.5 text-xs text-ink-500">
+              수기 금액 조작을 원천 차단하고 영수증 실결제액을 자동으로 1/N
+              정산합니다.
+            </p>
+          </div>
+
+          <button
+            type="button"
+            disabled={submitting}
+            onClick={onClose}
+            aria-label="영수증 OCR 닫기"
+            className="flex h-8 w-8 items-center justify-center rounded-xl text-ink-500 transition hover:bg-sand-100 hover:text-ink-900 disabled:opacity-40"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        {/* Body */}
+        <div className="flex-1 space-y-4 overflow-y-auto px-5 py-5 sm:px-6">
+          {/* 1) 시연용 영수증 시나리오 3종 원클릭 선택 */}
+          <div>
+            <div className="mb-2 flex items-center justify-between text-xs">
+              <span className="font-semibold text-ink-700">
+                1. 영수증 시나리오 선택 (발표용 원클릭)
+              </span>
+              <span className="text-[11px] text-ink-400">
+                실제 이미지 업로드도 가능
+              </span>
+            </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              {presets.map((preset) => {
+                const active = selectedPreset.id === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => handlePickPreset(preset)}
+                    className={cn(
+                      "rounded-2xl border p-3 text-left transition active:scale-[0.98]",
+                      active
+                        ? "border-ink-900 bg-ink-900 text-white shadow-sm"
+                        : "border-sand-200 bg-sand-50 text-ink-850 hover:border-sand-300 hover:bg-white"
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        "inline-block rounded-md px-1.5 py-0.5 text-[10px] font-semibold",
+                        active
+                          ? "bg-white/20 text-white"
+                          : preset.id === "traffic-overflow"
+                            ? "bg-amber-100 text-amber-800"
+                            : "bg-emerald-100 text-emerald-800"
+                      )}
+                    >
+                      {preset.badge}
+                    </span>
+                    <p className="tnum mt-2 text-sm font-bold">
+                      {preset.actualFare.toLocaleString("ko-KR")}원
+                    </p>
+                    <p
+                      className={cn(
+                        "mt-0.5 line-clamp-2 text-[10px] leading-snug",
+                        active ? "text-sand-200" : "text-ink-500"
+                      )}
+                    >
+                      {preset.title}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* 2) 실제 영수증 이미지 업로드 영역 (서버 전송/저장 ZERO, 로컬 미리보기) */}
+          <div>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/jpeg,image/png,image/webp"
+              onChange={handleFileChange}
+              className="hidden"
+            />
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="flex w-full items-center justify-between gap-3 rounded-2xl border border-dashed border-sand-300 bg-sand-50/80 px-4 py-3 text-left transition hover:border-ink-900/40 hover:bg-white"
+            >
+              <div className="flex min-w-0 items-center gap-3">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white text-ink-700 shadow-xs">
+                  {uploadedFileName ? (
+                    <FileImage className="h-4 w-4 text-accent-blue" />
+                  ) : (
+                    <Upload className="h-4 w-4" />
+                  )}
+                </div>
+                <div className="min-w-0">
+                  <p className="truncate text-xs font-semibold text-ink-900">
+                    {uploadedFileName
+                      ? `업로드됨: ${uploadedFileName}`
+                      : "카카오 T 결제 영수증 캡처 이미지 첨부 (선택)"}
+                  </p>
+                  <p className="text-[11px] text-ink-400">
+                    JPG · PNG · WEBP (최대 5MB) · 이미지는 브라우저에서만 처리되며 서버에 저장되지 않습니다
+                  </p>
+                </div>
+              </div>
+              <span className="shrink-0 rounded-lg bg-sand-200/80 px-2.5 py-1 text-[11px] font-semibold text-ink-700">
+                파일 선택
+              </span>
+            </button>
+
+            {fileError && (
+              <p
+                role="alert"
+                className="mt-2 rounded-xl bg-accent-amber/10 px-3 py-2 text-xs font-medium text-accent-amber"
+              >
+                {fileError}
+              </p>
+            )}
+          </div>
+
+          {/* 3) 모의 영수증 + AI OCR 스캔 프리뷰 */}
+          <div className="relative overflow-hidden rounded-2xl border border-sand-200 bg-sand-50 p-4">
+            {scanning && (
+              <div className="absolute inset-0 z-10 flex flex-col items-center justify-center bg-ink-900/75 text-white backdrop-blur-[2px]">
+                <Loader2 className="h-7 w-7 animate-spin text-emerald-400" />
+                <p className="mt-2.5 text-xs font-semibold">
+                  AI 영수증 OCR 금액 · 운행 구간 인식 중...
+                </p>
+                <p className="mt-0.5 text-[11px] text-white/60">
+                  수기 위변조 방지 검증 수행 중
+                </p>
+              </div>
+            )}
+
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <Receipt className="h-4 w-4 text-ink-600" />
+                <span className="text-xs font-bold text-ink-900">
+                  OCR 영수증 분석 결과
+                </span>
+              </div>
+              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-800">
+                <CheckCircle2 className="h-3 w-3" />
+                인식 신뢰도 {selectedPreset.confidence}%
+              </span>
+            </div>
+
+            <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-5">
+              {/* 좌측: 업로드 이미지 또는 깔끔한 모의 영수증 티켓 */}
+              <div className="flex items-center justify-center overflow-hidden rounded-xl border border-sand-200 bg-white p-3 sm:col-span-2">
+                {uploadedPreviewUrl ? (
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img
+                    src={uploadedPreviewUrl}
+                    alt="업로드된 택시 결제 영수증 미리보기"
+                    className="max-h-36 w-full rounded-lg object-contain"
+                  />
+                ) : (
+                  <div className="w-full space-y-1.5 font-mono text-[10px] text-ink-600">
+                    <p className="text-center font-sans text-[11px] font-bold text-ink-900">
+                      [모의 택시 영수증]
+                    </p>
+                    <div className="border-t border-dashed border-sand-300 pt-1.5">
+                      <p className="truncate">구간: {routeLabel}</p>
+                      <p>운수: {selectedPreset.taxiCompany}</p>
+                      <p>
+                        거리/시간: {selectedPreset.distanceKm} ·{" "}
+                        {selectedPreset.durationMin}분
+                      </p>
+                    </div>
+                    <div className="flex justify-between border-t border-dashed border-sand-300 pt-1.5 font-sans text-xs font-bold text-ink-900">
+                      <span>실결제액</span>
+                      <span className="tnum">
+                        {calc.actualFare.toLocaleString("ko-KR")}원
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* 우측: 1/N 재계산 & 차액 환급 미리보기 */}
+              <div className="flex flex-col justify-between rounded-xl border border-sand-200 bg-white p-3.5 text-xs sm:col-span-3">
+                <div className="space-y-1.5">
+                  <div className="flex justify-between text-ink-500">
+                    <span>최초 120% 선결제 (1인)</span>
+                    <span className="tnum line-through">
+                      {calc.preDepositPerPerson.toLocaleString("ko-KR")}원 취소
+                    </span>
+                  </div>
+                  <div className="flex justify-between font-semibold text-ink-900">
+                    <span>실요금 1/N 최종 재결제 ({memberCount}인)</span>
+                    <span className="tnum">
+                      {calc.actualPerPerson.toLocaleString("ko-KR")}원
+                    </span>
+                  </div>
+                </div>
+
+                <div
+                  className={cn(
+                    "mt-3 rounded-xl px-3 py-2.5 text-xs font-bold",
+                    calc.exceededDeposit
+                      ? "bg-amber-50 text-amber-900"
+                      : "bg-emerald-50 text-emerald-800"
+                  )}
+                >
+                  {calc.exceededDeposit ? (
+                    <div>
+                      <p className="flex items-center gap-1">
+                        <Sparkles className="h-3.5 w-3.5 text-accent-amber" />
+                        120% 초과 → 비상 예치금{" "}
+                        {calc.emergencyReserveUsed.toLocaleString("ko-KR")}원 1차
+                        방어
+                      </p>
+                      <p className="tnum mt-0.5 text-[11px] font-semibold text-amber-700">
+                        1인 추가 후불 자동 승인: +
+                        {calc.extraChargePerPerson.toLocaleString("ko-KR")}원
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="flex items-center justify-between">
+                      <span>1인 자동 환급액</span>
+                      <span className="tnum text-sm">
+                        +{calc.refundPerPerson.toLocaleString("ko-KR")}원 환급
+                      </span>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {scanned && (
+              <p className="mt-2.5 flex items-center gap-1 text-[11px] font-medium text-emerald-700">
+                <ShieldCheck className="h-3.5 w-3.5" />
+                OCR 스캔 및 정산 검증 완료 — 아래 버튼을 눌러 전원 자동 정산을
+                확정하세요.
+              </p>
+            )}
+          </div>
+        </div>
+
+        {/* Footer CTA */}
+        <div className="border-t border-sand-200/80 bg-sand-50/70 px-5 py-4 sm:px-6">
+          <button
+            type="button"
+            disabled={scanning || submitting}
+            onClick={() => void handleConfirm()}
+            className="inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-ink-900 py-3.5 text-xs font-semibold text-white shadow-sm transition hover:bg-ink-700 active:scale-[0.98] disabled:opacity-60"
+          >
+            {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
+            <span>
+              {submitting
+                ? "결제 취소 · 실요금 1/N 재결제 처리 중..."
+                : calc.exceededDeposit
+                  ? `실요금 ${calc.actualFare.toLocaleString("ko-KR")}원 정산 확정 (차액 자동 승인)`
+                  : `실요금 ${calc.actualFare.toLocaleString("ko-KR")}원 정산 확정 (인당 ${calc.refundPerPerson.toLocaleString("ko-KR")}원 환급)`}
+            </span>
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

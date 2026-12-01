@@ -1,0 +1,214 @@
+"use client";
+
+import { useEffect, useState, type FormEvent } from "react";
+import { BadgeCheck, ShieldCheck, UserRound, X } from "lucide-react";
+import {
+  DEMO_PERSONAS,
+  useUserSession,
+} from "@/components/auth/UserSessionProvider";
+import { useToast } from "@/components/ui/ToastProvider";
+import { cn } from "@/lib/cn";
+
+interface ProfileModalProps {
+  open: boolean;
+  onClose: () => void;
+}
+
+export function ProfileModal({ open, onClose }: ProfileModalProps) {
+  const { user, updateProfile, switchDemoPersona } = useUserSession();
+  const { showToast } = useToast();
+
+  const [nickname, setNickname] = useState(user.nickname);
+  const [email, setEmail] = useState("");
+  const [formError, setFormError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setNickname(user.nickname);
+      setEmail("");
+      setFormError(null);
+    }
+  }, [open, user.nickname]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
+
+  if (!open) return null;
+
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    const res = updateProfile({ nickname, email });
+    if (!res.ok) {
+      setFormError(res.error ?? "프로필 저장에 실패했습니다.");
+      return;
+    }
+    showToast("에리카 학우 프로필이 저장되었습니다.", "success");
+    onClose();
+  };
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="profile-modal-title"
+      className="fixed inset-0 z-50 flex items-end justify-center bg-ink-900/40 p-0 backdrop-blur-sm sm:items-center sm:p-4"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-md overflow-hidden rounded-t-3xl border border-sand-200 bg-white shadow-2xl animate-fade-up sm:rounded-3xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-start justify-between border-b border-sand-200/80 px-5 py-4 sm:px-6">
+          <div>
+            <div className="flex items-center gap-2">
+              <UserRound className="h-4 w-4 text-ink-700" />
+              <h2
+                id="profile-modal-title"
+                className="text-base font-bold tracking-ko-tight text-ink-900"
+              >
+                에리카 학우 프로필
+              </h2>
+            </div>
+            <p className="mt-0.5 text-xs text-ink-500">
+              원문 이메일·전화번호는 저장하지 않고 마스킹 정보만 사용합니다.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="프로필 닫기"
+            className="flex h-8 w-8 items-center justify-center rounded-xl text-ink-500 transition hover:bg-sand-100 hover:text-ink-900"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <form onSubmit={handleSubmit} className="space-y-4 px-5 py-5 sm:px-6">
+          <div className="flex items-center justify-between rounded-2xl border border-sand-200/80 bg-sand-50 px-4 py-3">
+            <div>
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-ink-900">
+                <BadgeCheck className="h-4 w-4 text-accent-blue" />
+                <span>{user.nickname}</span>
+              </div>
+              <p className="mt-0.5 text-[11px] text-ink-500">
+                인증 메일: {user.maskedEmail}
+              </p>
+            </div>
+            <div className="text-right">
+              <span className="text-[11px] text-ink-400">신뢰점수</span>
+              <p className="tnum text-sm font-bold text-emerald-700">
+                {user.trustScore}점
+              </p>
+            </div>
+          </div>
+
+          <div>
+            <label
+              htmlFor="profile-nickname"
+              className="block text-xs font-semibold text-ink-700"
+            >
+              동승 표시 닉네임 (2~16자)
+            </label>
+            <input
+              id="profile-nickname"
+              type="text"
+              value={nickname}
+              onChange={(e) => setNickname(e.target.value)}
+              maxLength={16}
+              required
+              className="mt-1.5 w-full rounded-xl border border-sand-300 bg-sand-50/70 px-3.5 py-2.5 text-xs font-medium text-ink-900 outline-none transition focus:border-ink-900 focus:bg-white"
+              placeholder="예: 에리카컴공26"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor="profile-email"
+              className="block text-xs font-semibold text-ink-700"
+            >
+              한양대 이메일 인증 (선택 · 자동 마스킹)
+            </label>
+            <input
+              id="profile-email"
+              type="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              className="mt-1.5 w-full rounded-xl border border-sand-300 bg-sand-50/70 px-3.5 py-2.5 text-xs font-medium text-ink-900 outline-none transition focus:border-ink-900 focus:bg-white"
+              placeholder="example@hanyang.ac.kr"
+            />
+            <p className="mt-1 flex items-center gap-1 text-[11px] text-ink-400">
+              <ShieldCheck className="h-3 w-3 text-accent-sage" />
+              입력 시 앞 2글자만 유지(ex***@hanyang.ac.kr)되며 원문은 폐기됩니다.
+            </p>
+          </div>
+
+          {formError && (
+            <p
+              role="alert"
+              className="rounded-xl bg-accent-amber/10 px-3 py-2 text-xs font-medium text-accent-amber"
+            >
+              {formError}
+            </p>
+          )}
+
+          {/* 다중 사용자 테스트 및 발표 시연용 빠른 계정 전환 */}
+          <div className="border-t border-sand-200/80 pt-4">
+            <div className="mb-2 flex items-center justify-between text-[11px]">
+              <span className="font-semibold text-ink-700">
+                시연용 빠른 학우 전환
+              </span>
+              <span className="text-ink-400">탭별 독립 세션</span>
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              {DEMO_PERSONAS.map((persona) => (
+                <button
+                  key={persona.userId}
+                  type="button"
+                  onClick={() => {
+                    switchDemoPersona(persona);
+                    showToast(
+                      `${persona.nickname} 계정으로 전환했습니다.`,
+                      "success"
+                    );
+                    onClose();
+                  }}
+                  className={cn(
+                    "rounded-xl border px-3 py-2 text-left text-[11px] transition active:scale-[0.98]",
+                    user.userId === persona.userId
+                      ? "border-ink-900 bg-ink-900 font-semibold text-white"
+                      : "border-sand-200 bg-sand-50 text-ink-700 hover:border-sand-300 hover:bg-white"
+                  )}
+                >
+                  <div className="truncate font-semibold">{persona.nickname}</div>
+                  <div
+                    className={cn(
+                      "tnum text-[10px]",
+                      user.userId === persona.userId
+                        ? "text-sand-300"
+                        : "text-ink-400"
+                    )}
+                  >
+                    신뢰 {persona.trustScore}점
+                  </div>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <button
+            type="submit"
+            className="w-full rounded-2xl bg-ink-900 py-3 text-xs font-semibold text-white shadow-sm transition hover:bg-ink-700 active:scale-[0.98]"
+          >
+            프로필 저장하기
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+}

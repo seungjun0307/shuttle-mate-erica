@@ -1,0 +1,57 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    background-color: #f7f5f0;
+    color: #191918;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+    scroll-behavior: smooth;
+  }
+
+  body {
+    background-color: #f7f5f0;
+    color: #191918;
+    font-feature-settings: "ss05" 1;
+  }
+
+  /* 접근성을 위한 부드러운 키보드 포커스 링 */
+  :focus-visible {
+    outline: 2px solid #191918;
+    outline-offset: 2px;
+  }
+}
+
+@layer utilities {
+  /* 카운트다운·요금·좌석 숫자의 가로 폭 흔들림 방지 */
+  .tnum {
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* 정교한 한국어 헤딩 자간 */
+  .tracking-ko-tight {
+    letter-spacing: -0.025em;
+  }
+}
+
+/* 은은한 스크롤바 */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #ddd7ca;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #c5beb0;
+}

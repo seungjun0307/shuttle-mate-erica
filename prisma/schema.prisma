@@ -1,0 +1,91 @@
+// Prisma Schema for 셔틀메이트 ERICA (MongoDB Atlas)
+// MongoDB 동기화: npx prisma db push
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mongodb"
+  url      = env("DATABASE_URL")
+}
+
+enum RoomDirection {
+  toCampus
+  toStation
+}
+
+enum RoomStatus {
+  RECRUITING
+  MATCHED
+  COMPLETED
+  CANCELLED
+}
+
+enum MemberRole {
+  HOST
+  PASSENGER
+}
+
+type RoomMember {
+  userId     String
+  nickname   String
+  role       MemberRole
+  trustScore Int
+  joinedAt   DateTime
+}
+
+type RoomMessage {
+  id        String
+  userId    String
+  nickname  String
+  content   String
+  createdAt DateTime
+}
+
+enum SettlementStage {
+  IDLE
+  DEPOSIT_COLLECTING
+  VIRTUAL_CARD_ISSUED
+  SETTLED
+}
+
+type RoomSettlement {
+  stage                SettlementStage
+  paidUserIds          String[]
+  preDepositTotal      Int
+  preDepositPerPerson  Int
+  virtualCardLast4     String?
+  virtualCardLimit     Int
+  actualFare           Int?
+  actualPerPerson      Int?
+  refundPerPerson      Int             @default(0)
+  extraChargePerPerson Int             @default(0)
+  ocrScenarioLabel     String?
+  settledAt            DateTime?
+  updatedAt            DateTime
+}
+
+model Room {
+  id            String          @id @default(auto()) @map("_id") @db.ObjectId
+  hostId        String
+  direction     RoomDirection
+  origin        String
+  destination   String
+  departureTime String
+  memo          String
+  maxCapacity   Int             @default(4)
+  currentCount  Int             @default(1)
+  estimatedFare Int             @default(6000)
+  totalFare     Int?
+  taxiPlate     String?
+  status        RoomStatus      @default(RECRUITING)
+  members       RoomMember[]
+  messages      RoomMessage[]
+  settlement    RoomSettlement?
+  createdAt     DateTime        @default(now())
+  updatedAt     DateTime        @updatedAt
+
+  @@index([status, direction, createdAt])
+  @@map("rooms")
+}

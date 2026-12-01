@@ -1,0 +1,35 @@
+import { enforceRateLimit } from "@/lib/api/rateLimit";
+import { jsonError, jsonSuccess, parseJsonBody } from "@/lib/api/response";
+import { getRoomRepository } from "@/lib/rooms/repository";
+import {
+  roomIdSchema,
+  settlementActionSchema,
+} from "@/lib/rooms/validation";
+
+export const dynamic = "force-dynamic";
+
+interface RouteParams {
+  params: {
+    id: string;
+  };
+}
+
+export async function POST(request: Request, { params }: RouteParams) {
+  try {
+    enforceRateLimit(request, { bucket: "rooms-settlement", limit: 40, windowMs: 60_000 });
+    const roomId = roomIdSchema.parse(params.id);
+    const body = await parseJsonBody(request);
+    const input = settlementActionSchema.parse(body);
+
+    const repo = getRoomRepository();
+    const room = await repo.processSettlementActionAtomic(roomId, input);
+
+    return jsonSuccess({
+      ok: true,
+      mode: repo.mode,
+      room,
+    });
+  } catch (error) {
+    return jsonError(error);
+  }
+}
