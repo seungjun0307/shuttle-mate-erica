@@ -206,8 +206,9 @@ export function VirtualCardWidget({
             <li className="flex items-start gap-2">
               <span className="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-ink-900" />
               <span>
-                방장 개인 계좌가 아닌 <strong>전용 1회용 가상카드</strong>로
-                결제해 사비 부담과 먹튀 위험이 0원입니다.
+                우버·타다 등 카드번호 입력 가능 택시앱에서{" "}
+                <strong>전용 1회용 가상카드</strong>로 결제해 방장 사비 부담과
+                먹튀 위험이 0원입니다.
               </span>
             </li>
             <li className="flex items-start gap-2">

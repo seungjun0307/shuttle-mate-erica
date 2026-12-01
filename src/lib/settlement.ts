@@ -1,25 +1,40 @@
 /**
- * 셔틀메이트 ERICA — 120% 선결제 · 1회용 가상카드 · 실요금 1/N 차액 환급 정산 엔진
+ * 셔틀메이트 ERICA — 에스크로 투트랙 정산 엔진
+ *
+ * [트랙 1 · HOST_CARD_ESCROW (기본·추천)]
+ * - 카카오 T 등 본인 명의 카드 전용 앱 및 웹앱 NFC 제약 환경에 최적화
+ * - 동승자만 120% 안심 예치(방장 이중 결제 부담 제거, 선결제 0원)
+ * - 방장 본인카드 결제 → 하차 후 영수증 OCR 제출 → 동승자 실요금 합계 방장 계좌 즉시 자동 입금 + 동승자 차액 환급
+ * - 24시간 내 영수증 미제출 시 동승자 예치금 100% 자동 환불 보호 정책
+ *
+ * [트랙 2 · VIRTUAL_CARD (선택)]
+ * - 우버·타다 등 카드번호 입력 가능 앱 및 시연용
+ * - 방장 포함 전원 120% 예치 → 4000-00 시연 프리픽스 1회용 가상카드 발급 → 영수증 OCR → 전원 차액 환급
  *
  * [보안 및 시연 원칙]
- * - 실제 카드사 PG 연동이나 실명·실제 카드번호·계좌번호를 수집/저장하지 않습니다.
- * - 가상카드 번호는 테스트 전용 프리픽스(4000-00)를 사용하는 100% 시뮬레이션 데이터입니다.
+ * - 실제 카드사 PG 연동이나 실명·실제 카드번호·실제 계좌번호를 수집/저장하지 않습니다.
  * - 여객자동차 운수사업법 준수: 플랫폼 중개 수수료는 항상 0원이며, 실요금을 인원수로 균등 1/N 분담합니다.
  */
+
+export type SettlementMode = "HOST_CARD_ESCROW" | "VIRTUAL_CARD";
 
 export type SettlementStage =
   | "IDLE"
   | "DEPOSIT_COLLECTING"
+  | "HOST_ESCROW_READY"
   | "VIRTUAL_CARD_ISSUED"
   | "SETTLED";
 
 export interface RoomSettlementDTO {
+  mode: SettlementMode;
   stage: SettlementStage;
   paidUserIds: string[];
   preDepositTotal: number;
   preDepositPerPerson: number;
   virtualCardLast4: string | null;
   virtualCardLimit: number;
+  hostPayoutAccountMasked: string | null;
+  hostPayoutAmount: number;
   actualFare: number | null;
   actualPerPerson: number | null;
   refundPerPerson: number;
@@ -30,12 +45,16 @@ export interface RoomSettlementDTO {
 }
 
 export interface SettlementCalculation {
+  mode: SettlementMode;
   estimatedFare: number;
   memberCount: number;
+  passengerCount: number;
   preDepositTotal: number;
   preDepositPerPerson: number;
+  escrowCollectedTotal: number;
   actualFare: number;
   actualPerPerson: number;
+  hostPayoutAmount: number;
   refundPerPerson: number;
   extraChargePerPerson: number;
   exceededDeposit: boolean;
@@ -73,8 +92,15 @@ export const ALLOWED_RECEIPT_MIME_TYPES = [
   "image/webp",
 ] as const;
 
+const DEMO_MASKED_BANKS = [
+  "토스뱅크",
+  "카카오뱅크",
+  "신한은행(모의)",
+  "KB국민(모의)",
+] as const;
+
 /**
- * 120% 선결제 총액 및 1인당 예치금을 정수(원) 단위로 계산합니다.
+ * 120% 선결제 총액(예상 요금의 120%) 및 1인당 예치금을 정수(원) 단위로 계산합니다.
  */
 export function calculatePreDeposit(
   estimatedFare: number,
@@ -87,43 +113,75 @@ export function calculatePreDeposit(
 }
 
 /**
- * 하차 후 영수증 실결제액 기준으로 1/N 최종 정산(환급 또는 초과 후불 승인)을 계산합니다.
+ * 하차 후 영수증 실결제액 기준으로 1/N 최종 정산(방장 계좌 자동 입금 · 동승자 차액 환급 · 초과 후불 승인)을 계산합니다.
  */
 export function calculateFinalSettlement(params: {
   estimatedFare: number;
   memberCount: number;
   actualFare: number;
+  mode?: SettlementMode;
 }): SettlementCalculation {
+  const mode: SettlementMode = params.mode ?? "HOST_CARD_ESCROW";
   const safeCount = Math.max(1, Math.floor(params.memberCount));
+  const passengerCount = Math.max(0, safeCount - 1);
   const { preDepositTotal, preDepositPerPerson } = calculatePreDeposit(
     params.estimatedFare,
     safeCount
   );
 
+  const escrowCollectedTotal =
+    mode === "HOST_CARD_ESCROW"
+      ? preDepositPerPerson * passengerCount
+      : preDepositTotal;
+
   const actualFare = Math.max(0, Math.round(params.actualFare));
   const actualPerPerson = Math.round(actualFare / safeCount);
-  const deltaPerPerson = preDepositPerPerson - actualPerPerson;
+  const hostPayoutAmount =
+    mode === "HOST_CARD_ESCROW" ? actualPerPerson * passengerCount : 0;
 
+  const deltaPerPerson = preDepositPerPerson - actualPerPerson;
   const refundPerPerson = deltaPerPerson > 0 ? deltaPerPerson : 0;
-  const extraChargePerPerson = deltaPerPerson < 0 ? Math.abs(deltaPerPerson) : 0;
+  const extraChargePerPerson =
+    deltaPerPerson < 0 ? Math.abs(deltaPerPerson) : 0;
   const exceededDeposit = actualFare > preDepositTotal;
   const emergencyReserveUsed = exceededDeposit
     ? actualFare - preDepositTotal
     : 0;
 
   return {
+    mode,
     estimatedFare: params.estimatedFare,
     memberCount: safeCount,
+    passengerCount,
     preDepositTotal,
     preDepositPerPerson,
+    escrowCollectedTotal,
     actualFare,
     actualPerPerson,
+    hostPayoutAmount,
     refundPerPerson,
     extraChargePerPerson,
     exceededDeposit,
     emergencyReserveUsed,
     platformFee: 0,
   };
+}
+
+/**
+ * 방 ID 기반으로 결정적인 시연용 마스킹 정산 계좌 라벨을 생성합니다.
+ * 실제 은행 계좌번호를 수집하거나 저장하지 않습니다.
+ */
+export function generateMockHostPayoutAccount(roomId: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < roomId.length; i++) {
+    hash ^= roomId.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const unsigned = hash >>> 0;
+  const bank = DEMO_MASKED_BANKS[unsigned % DEMO_MASKED_BANKS.length]!;
+  const prefix = String(1000 + (unsigned % 8999));
+  const suffix = String(10 + (Math.floor(unsigned / 100) % 89));
+  return `${bank} ${prefix}-**-****${suffix}`;
 }
 
 /**

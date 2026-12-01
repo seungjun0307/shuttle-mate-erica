@@ -43,27 +43,50 @@ type RoomMessage {
   createdAt DateTime
 }
 
+enum ReviewTag {
+  ON_TIME
+  KIND_RIDE
+  FAST_SETTLEMENT
+}
+
+type RoomReview {
+  id           String
+  reviewerId   String
+  targetUserId String
+  tag          ReviewTag
+  createdAt    DateTime
+}
+
+enum SettlementMode {
+  HOST_CARD_ESCROW
+  VIRTUAL_CARD
+}
+
 enum SettlementStage {
   IDLE
   DEPOSIT_COLLECTING
+  HOST_ESCROW_READY
   VIRTUAL_CARD_ISSUED
   SETTLED
 }
 
 type RoomSettlement {
-  stage                SettlementStage
-  paidUserIds          String[]
-  preDepositTotal      Int
-  preDepositPerPerson  Int
-  virtualCardLast4     String?
-  virtualCardLimit     Int
-  actualFare           Int?
-  actualPerPerson      Int?
-  refundPerPerson      Int             @default(0)
-  extraChargePerPerson Int             @default(0)
-  ocrScenarioLabel     String?
-  settledAt            DateTime?
-  updatedAt            DateTime
+  mode                    SettlementMode  @default(HOST_CARD_ESCROW)
+  stage                   SettlementStage
+  paidUserIds             String[]
+  preDepositTotal         Int
+  preDepositPerPerson     Int
+  virtualCardLast4        String?
+  virtualCardLimit        Int
+  hostPayoutAccountMasked String?
+  hostPayoutAmount        Int             @default(0)
+  actualFare              Int?
+  actualPerPerson         Int?
+  refundPerPerson         Int             @default(0)
+  extraChargePerPerson    Int             @default(0)
+  ocrScenarioLabel        String?
+  settledAt               DateTime?
+  updatedAt               DateTime
 }
 
 model Room {
@@ -82,6 +105,7 @@ model Room {
   status        RoomStatus      @default(RECRUITING)
   members       RoomMember[]
   messages      RoomMessage[]
+  reviews       RoomReview[]
   settlement    RoomSettlement?
   createdAt     DateTime        @default(now())
   updatedAt     DateTime        @updatedAt

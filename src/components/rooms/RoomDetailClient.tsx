@@ -604,10 +604,12 @@ export function RoomDetailClient({ roomId }: RoomDetailClientProps) {
                   <CreditCard className="h-4 w-4" />
                   <span>
                     {settlementStage === "SETTLED"
-                      ? "최종 1/N 정산 · 환급 영수증 보기"
-                      : settlementStage === "VIRTUAL_CARD_ISSUED"
-                        ? "1회용 가상카드 · 영수증 OCR 정산하기"
-                        : "120% 안심 선결제 · 가상카드 발급"}
+                      ? "정산 영수증 · 동승자 매너 평가하기"
+                      : settlementStage === "HOST_ESCROW_READY"
+                        ? "본인카드 결제 · 영수증 OCR 정산하기"
+                        : settlementStage === "VIRTUAL_CARD_ISSUED"
+                          ? "1회용 가상카드 · 영수증 OCR 정산하기"
+                          : "안심 120% 에스크로 정산 시작"}
                   </span>
                 </button>
 

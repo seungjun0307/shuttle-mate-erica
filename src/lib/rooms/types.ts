@@ -4,6 +4,7 @@ export type RoomDirection = "toCampus" | "toStation";
 export type RoomStatus = "RECRUITING" | "MATCHED" | "COMPLETED" | "CANCELLED";
 export type MemberRole = "HOST" | "PASSENGER";
 export type StorageMode = "mongodb" | "local-demo";
+export type ReviewTag = "ON_TIME" | "KIND_RIDE" | "FAST_SETTLEMENT";
 
 export interface RoomMemberDTO {
   userId: string;
@@ -18,6 +19,14 @@ export interface RoomMessageDTO {
   userId: string;
   nickname: string;
   content: string;
+  createdAt: string; // ISO-8601
+}
+
+export interface RoomReviewDTO {
+  id: string;
+  reviewerId: string;
+  targetUserId: string;
+  tag: ReviewTag;
   createdAt: string; // ISO-8601
 }
 
@@ -37,6 +46,7 @@ export interface RoomDTO {
   status: RoomStatus;
   members: RoomMemberDTO[];
   messages: RoomMessageDTO[];
+  reviews: RoomReviewDTO[];
   settlement: RoomSettlementDTO | null;
   createdAt: string;
   updatedAt: string;
@@ -58,6 +68,7 @@ export type RoomErrorCode =
   | "ROOM_FULL"
   | "ROOM_NOT_RECRUITING"
   | "ALREADY_JOINED"
+  | "ALREADY_REVIEWED"
   | "NOT_A_MEMBER"
   | "FORBIDDEN"
   | "NO_AVAILABLE_ROOM"

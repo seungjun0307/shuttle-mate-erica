@@ -12,10 +12,12 @@ import {
   X,
 } from "lucide-react";
 import { cn } from "@/lib/cn";
+import type { SettlementMode } from "@/lib/settlement";
 
 interface MockPgPaymentModalProps {
   open: boolean;
   onClose: () => void;
+  mode: SettlementMode;
   routeLabel: string;
   memberCount: number;
   estimatedFare: number;
@@ -56,6 +58,7 @@ const MOCK_PAYMENT_METHODS: ReadonlyArray<{
 export function MockPgPaymentModal({
   open,
   onClose,
+  mode,
   routeLabel,
   memberCount,
   estimatedFare,
@@ -64,6 +67,8 @@ export function MockPgPaymentModal({
   onConfirmMyDeposit,
   onConfirmDemoAllDeposits,
 }: MockPgPaymentModalProps) {
+  const isHostEscrow = mode === "HOST_CARD_ESCROW";
+  const passengerCount = Math.max(1, memberCount - 1);
   const [method, setMethod] = useState<MockMethodId>("paymoney");
   const [processingMode, setProcessingMode] = useState<
     null | "single" | "all"
@@ -166,7 +171,9 @@ export function MockPgPaymentModal({
                 안심 에스크로 예치 완료!
               </h3>
               <p className="mt-1 text-xs text-ink-500">
-                모인 예치금으로 방장용 1회용 가상카드를 준비합니다.
+                {isHostEscrow
+                  ? "에스크로 보관 완료! 방장님이 본인 카드로 결제 후 영수증을 스캔하면 자동 정산됩니다."
+                  : "모인 예치금으로 방장용 1회용 가상카드를 준비합니다."}
               </p>
             </div>
           ) : (
@@ -266,12 +273,23 @@ export function MockPgPaymentModal({
               <p className="flex items-start gap-1.5 rounded-xl bg-emerald-50/70 px-3 py-2.5 text-[11px] leading-relaxed text-emerald-800">
                 <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600" />
                 <span>
-                  방장 개인 계좌로 송금되지 않고{" "}
-                  <strong>
-                    총 {preDepositTotal.toLocaleString("ko-KR")}원 한도 1회용
-                    가상카드
-                  </strong>
-                  로 예치되며, 하차 후 실결제 차액은 자동 환급됩니다.
+                  {isHostEscrow ? (
+                    <>
+                      방장 개인 계좌로 바로 송금되지 않고{" "}
+                      <strong>플랫폼 에스크로에 안전 보관</strong>됩니다. 하차
+                      후 영수증 확인 시 실요금 1/N만 방장 계좌로 정산되며,{" "}
+                      <strong>24시간 미제출 시 100% 자동 환불</strong>됩니다.
+                    </>
+                  ) : (
+                    <>
+                      방장 개인 계좌로 송금되지 않고{" "}
+                      <strong>
+                        총 {preDepositTotal.toLocaleString("ko-KR")}원 한도
+                        1회용 가상카드
+                      </strong>
+                      로 예치되며, 하차 후 실결제 차액은 자동 환급됩니다.
+                    </>
+                  )}
                 </span>
               </p>
 
@@ -305,7 +323,9 @@ export function MockPgPaymentModal({
                   <span>
                     {processingMode === "all"
                       ? "전원 예치 시뮬레이션 중..."
-                      : `발표 시연용 · 참여자 ${memberCount}명 전원 일괄 선결제 완료`}
+                      : isHostEscrow
+                        ? `발표 시연용 · 동승자 ${passengerCount}명 전원 예치 일괄 완료`
+                        : `발표 시연용 · 참여자 ${memberCount}명 전원 일괄 선결제 완료`}
                   </span>
                 </button>
               </div>

@@ -4,8 +4,10 @@ import { getPrismaClient, isMongoConfigured } from "../prisma";
 import {
   calculateFinalSettlement,
   calculatePreDeposit,
+  generateMockHostPayoutAccount,
   generateMockVirtualCard,
   type RoomSettlementDTO,
+  type SettlementMode,
   type SettlementStage,
 } from "../settlement";
 import {
@@ -13,15 +15,18 @@ import {
   type JoinRoomResult,
   type LeaveRoomResult,
   type MemberRole,
+  type ReviewTag,
   type RoomDTO,
   type RoomDirection,
   type RoomMemberDTO,
   type RoomMessageDTO,
+  type RoomReviewDTO,
   type RoomStatus,
   type StorageMode,
 } from "./types";
 import type {
   CreateMessageInput,
+  CreateReviewInput,
   CreateRoomInput,
   JoinRoomInput,
   QuickMatchInput,
@@ -54,12 +59,16 @@ export interface RoomRepository {
     roomId: string,
     input: SettlementActionInput
   ): Promise<RoomDTO>;
+  addReviewAtomic(
+    roomId: string,
+    input: CreateReviewInput
+  ): Promise<{ room: RoomDTO; review: RoomReviewDTO }>;
 }
 
 const OBJECT_ID_PATTERN = /^[a-fA-F0-9]{24}$/;
 
 /**
- * MongoDB·로컬 리포지토리가 공통으로 사용하는 순수 정산 상태 전이 엔진
+ * MongoDB·로컬 리포지토리가 공통으로 사용하는 순수 정산 상태 전이 엔진 (에스크로 투트랙 지원)
  */
 function computeNextSettlementTransition(
   room: RoomDTO,
@@ -68,6 +77,7 @@ function computeNextSettlementTransition(
   nextSettlement: RoomSettlementDTO | null;
   nextStatus: RoomStatus;
   nextTotalFare: number | null;
+  clearReviews: boolean;
 } {
   const isMember = room.members.some((m) => m.userId === input.userId);
   if (!isMember) {
@@ -84,6 +94,11 @@ function computeNextSettlementTransition(
     room.estimatedFare,
     memberCount
   );
+  const currentMode: SettlementMode =
+    room.settlement?.mode ?? "HOST_CARD_ESCROW";
+  const maskedAccount =
+    room.settlement?.hostPayoutAccountMasked ??
+    generateMockHostPayoutAccount(room.id);
 
   if (input.action === "reset_demo") {
     return {
@@ -91,6 +106,52 @@ function computeNextSettlementTransition(
       nextStatus:
         room.currentCount >= room.maxCapacity ? "MATCHED" : "RECRUITING",
       nextTotalFare: null,
+      clearReviews: true,
+    };
+  }
+
+  if (input.action === "select_mode") {
+    if (room.hostId !== input.userId) {
+      throw new RoomDomainError(
+        "FORBIDDEN",
+        "정산 방식(트랙) 선택은 방장만 변경할 수 있습니다.",
+        403
+      );
+    }
+
+    const currentStage = room.settlement?.stage ?? "IDLE";
+    const paidCount = room.settlement?.paidUserIds.length ?? 0;
+    if (currentStage !== "IDLE" || paidCount > 0) {
+      throw new RoomDomainError(
+        "ROOM_NOT_RECRUITING",
+        "예치 결제가 시작된 이후에는 정산 방식을 변경할 수 없습니다.",
+        409
+      );
+    }
+
+    return {
+      nextSettlement: {
+        mode: input.mode,
+        stage: "IDLE",
+        paidUserIds: [],
+        preDepositTotal,
+        preDepositPerPerson,
+        virtualCardLast4: null,
+        virtualCardLimit: input.mode === "VIRTUAL_CARD" ? preDepositTotal : 0,
+        hostPayoutAccountMasked:
+          input.mode === "HOST_CARD_ESCROW" ? maskedAccount : null,
+        hostPayoutAmount: 0,
+        actualFare: null,
+        actualPerPerson: null,
+        refundPerPerson: 0,
+        extraChargePerPerson: 0,
+        ocrScenarioLabel: null,
+        settledAt: null,
+        updatedAt: nowIso,
+      },
+      nextStatus: room.status,
+      nextTotalFare: room.totalFare,
+      clearReviews: false,
     };
   }
 
@@ -103,9 +164,48 @@ function computeNextSettlementTransition(
       );
     }
 
+    if (currentMode === "HOST_CARD_ESCROW" && room.hostId === input.userId) {
+      throw new RoomDomainError(
+        "ROOM_NOT_RECRUITING",
+        "방장 본인카드 결제 모드에서는 동승자만 120% 안심 예치를 진행합니다. (방장 선결제 0원)",
+        409
+      );
+    }
+
     const existingPaid = new Set(room.settlement?.paidUserIds ?? []);
     existingPaid.add(input.userId);
     const paidUserIds = Array.from(existingPaid);
+
+    if (currentMode === "HOST_CARD_ESCROW") {
+      const passengers = room.members.filter((m) => m.userId !== room.hostId);
+      const allPassengersPaid =
+        passengers.length > 0 &&
+        passengers.every((m) => existingPaid.has(m.userId));
+
+      return {
+        nextSettlement: {
+          mode: "HOST_CARD_ESCROW",
+          stage: allPassengersPaid ? "HOST_ESCROW_READY" : "DEPOSIT_COLLECTING",
+          paidUserIds,
+          preDepositTotal,
+          preDepositPerPerson,
+          virtualCardLast4: null,
+          virtualCardLimit: 0,
+          hostPayoutAccountMasked: maskedAccount,
+          hostPayoutAmount: 0,
+          actualFare: null,
+          actualPerPerson: null,
+          refundPerPerson: 0,
+          extraChargePerPerson: 0,
+          ocrScenarioLabel: null,
+          settledAt: null,
+          updatedAt: nowIso,
+        },
+        nextStatus: room.status,
+        nextTotalFare: room.totalFare,
+        clearReviews: false,
+      };
+    }
 
     const allMembersPaid = room.members.every((m) => existingPaid.has(m.userId));
     const canIssueCard =
@@ -116,12 +216,15 @@ function computeNextSettlementTransition(
 
     return {
       nextSettlement: {
+        mode: "VIRTUAL_CARD",
         stage: canIssueCard ? "VIRTUAL_CARD_ISSUED" : "DEPOSIT_COLLECTING",
         paidUserIds,
         preDepositTotal,
         preDepositPerPerson,
         virtualCardLast4: virtualCard?.last4 ?? null,
         virtualCardLimit: preDepositTotal,
+        hostPayoutAccountMasked: null,
+        hostPayoutAmount: 0,
         actualFare: null,
         actualPerPerson: null,
         refundPerPerson: 0,
@@ -132,6 +235,7 @@ function computeNextSettlementTransition(
       },
       nextStatus: room.status,
       nextTotalFare: room.totalFare,
+      clearReviews: false,
     };
   }
 
@@ -144,17 +248,55 @@ function computeNextSettlementTransition(
       );
     }
 
+    if (currentMode === "HOST_CARD_ESCROW") {
+      const passengers = room.members.filter((m) => m.userId !== room.hostId);
+      if (passengers.length === 0) {
+        throw new RoomDomainError(
+          "ROOM_NOT_RECRUITING",
+          "동승자가 1명 이상 참여해야 안심 예치를 완료할 수 있습니다. 먼저 '빈 자리 자동 채우기'를 눌러 보세요.",
+          409
+        );
+      }
+
+      return {
+        nextSettlement: {
+          mode: "HOST_CARD_ESCROW",
+          stage: "HOST_ESCROW_READY",
+          paidUserIds: passengers.map((m) => m.userId),
+          preDepositTotal,
+          preDepositPerPerson,
+          virtualCardLast4: null,
+          virtualCardLimit: 0,
+          hostPayoutAccountMasked: maskedAccount,
+          hostPayoutAmount: 0,
+          actualFare: null,
+          actualPerPerson: null,
+          refundPerPerson: 0,
+          extraChargePerPerson: 0,
+          ocrScenarioLabel: null,
+          settledAt: null,
+          updatedAt: nowIso,
+        },
+        nextStatus: room.status,
+        nextTotalFare: room.totalFare,
+        clearReviews: false,
+      };
+    }
+
     const paidUserIds = room.members.map((m) => m.userId);
     const virtualCard = generateMockVirtualCard(room.id, preDepositTotal);
 
     return {
       nextSettlement: {
+        mode: "VIRTUAL_CARD",
         stage: "VIRTUAL_CARD_ISSUED",
         paidUserIds,
         preDepositTotal,
         preDepositPerPerson,
         virtualCardLast4: virtualCard.last4,
         virtualCardLimit: preDepositTotal,
+        hostPayoutAccountMasked: null,
+        hostPayoutAmount: 0,
         actualFare: null,
         actualPerPerson: null,
         refundPerPerson: 0,
@@ -165,6 +307,7 @@ function computeNextSettlementTransition(
       },
       nextStatus: room.status,
       nextTotalFare: room.totalFare,
+      clearReviews: false,
     };
   }
 
@@ -177,10 +320,13 @@ function computeNextSettlementTransition(
     );
   }
 
-  if (room.settlement?.stage !== "VIRTUAL_CARD_ISSUED") {
+  const readyStage =
+    room.settlement?.stage === "HOST_ESCROW_READY" ||
+    room.settlement?.stage === "VIRTUAL_CARD_ISSUED";
+  if (!readyStage || !room.settlement) {
     throw new RoomDomainError(
       "ROOM_NOT_RECRUITING",
-      "120% 선결제 및 1회용 가상카드 발급 이후에 영수증 정산을 진행할 수 있습니다.",
+      "120% 안심 예치 완료 이후에 영수증 OCR 정산을 제출할 수 있습니다.",
       409
     );
   }
@@ -189,16 +335,21 @@ function computeNextSettlementTransition(
     estimatedFare: room.estimatedFare,
     memberCount,
     actualFare: input.actualFare,
+    mode: currentMode,
   });
 
   return {
     nextSettlement: {
+      mode: currentMode,
       stage: "SETTLED",
       paidUserIds: room.settlement.paidUserIds,
       preDepositTotal: calc.preDepositTotal,
       preDepositPerPerson: calc.preDepositPerPerson,
       virtualCardLast4: room.settlement.virtualCardLast4,
       virtualCardLimit: room.settlement.virtualCardLimit,
+      hostPayoutAccountMasked:
+        currentMode === "HOST_CARD_ESCROW" ? maskedAccount : null,
+      hostPayoutAmount: calc.hostPayoutAmount,
       actualFare: calc.actualFare,
       actualPerPerson: calc.actualPerPerson,
       refundPerPerson: calc.refundPerPerson,
@@ -209,6 +360,7 @@ function computeNextSettlementTransition(
     },
     nextStatus: "COMPLETED",
     nextTotalFare: calc.actualFare,
+    clearReviews: false,
   };
 }
 
@@ -240,13 +392,24 @@ interface RawMongoMessage {
   createdAt: string | Date | RawMongoDate;
 }
 
+interface RawMongoReview {
+  id: string;
+  reviewerId: string;
+  targetUserId: string;
+  tag: ReviewTag;
+  createdAt: string | Date | RawMongoDate;
+}
+
 interface RawMongoSettlement {
+  mode?: SettlementMode;
   stage: SettlementStage;
   paidUserIds: string[];
   preDepositTotal: number;
   preDepositPerPerson: number;
   virtualCardLast4?: string | null;
   virtualCardLimit: number;
+  hostPayoutAccountMasked?: string | null;
+  hostPayoutAmount?: number;
   actualFare?: number | null;
   actualPerPerson?: number | null;
   refundPerPerson?: number;
@@ -272,6 +435,7 @@ interface RawMongoRoomDoc {
   status: RoomStatus;
   members?: RawMongoMember[];
   messages?: RawMongoMessage[];
+  reviews?: RawMongoReview[];
   settlement?: RawMongoSettlement | null;
   createdAt: string | Date | RawMongoDate;
   updatedAt: string | Date | RawMongoDate;
@@ -316,14 +480,25 @@ function mapRawMongoRoom(doc: RawMongoRoomDoc): RoomDTO {
       content: msg.content,
       createdAt: normalizeIsoDate(msg.createdAt),
     })),
+    reviews: (doc.reviews ?? []).map((rev) => ({
+      id: rev.id,
+      reviewerId: rev.reviewerId,
+      targetUserId: rev.targetUserId,
+      tag: rev.tag,
+      createdAt: normalizeIsoDate(rev.createdAt),
+    })),
     settlement: doc.settlement
       ? {
+          mode: doc.settlement.mode ?? "HOST_CARD_ESCROW",
           stage: doc.settlement.stage,
           paidUserIds: doc.settlement.paidUserIds ?? [],
           preDepositTotal: doc.settlement.preDepositTotal,
           preDepositPerPerson: doc.settlement.preDepositPerPerson,
           virtualCardLast4: doc.settlement.virtualCardLast4 ?? null,
           virtualCardLimit: doc.settlement.virtualCardLimit,
+          hostPayoutAccountMasked:
+            doc.settlement.hostPayoutAccountMasked ?? null,
+          hostPayoutAmount: doc.settlement.hostPayoutAmount ?? 0,
           actualFare: doc.settlement.actualFare ?? null,
           actualPerPerson: doc.settlement.actualPerPerson ?? null,
           refundPerPerson: doc.settlement.refundPerPerson ?? 0,
@@ -368,13 +543,23 @@ function mapPrismaRoom(record: {
     content: string;
     createdAt: Date;
   }>;
+  reviews: Array<{
+    id: string;
+    reviewerId: string;
+    targetUserId: string;
+    tag: ReviewTag;
+    createdAt: Date;
+  }>;
   settlement: {
+    mode: SettlementMode;
     stage: SettlementStage;
     paidUserIds: string[];
     preDepositTotal: number;
     preDepositPerPerson: number;
     virtualCardLast4: string | null;
     virtualCardLimit: number;
+    hostPayoutAccountMasked: string | null;
+    hostPayoutAmount: number;
     actualFare: number | null;
     actualPerPerson: number | null;
     refundPerPerson: number;
@@ -414,14 +599,24 @@ function mapPrismaRoom(record: {
       content: msg.content,
       createdAt: msg.createdAt.toISOString(),
     })),
+    reviews: (record.reviews ?? []).map((rev) => ({
+      id: rev.id,
+      reviewerId: rev.reviewerId,
+      targetUserId: rev.targetUserId,
+      tag: rev.tag,
+      createdAt: rev.createdAt.toISOString(),
+    })),
     settlement: record.settlement
       ? {
+          mode: record.settlement.mode ?? "HOST_CARD_ESCROW",
           stage: record.settlement.stage,
           paidUserIds: record.settlement.paidUserIds,
           preDepositTotal: record.settlement.preDepositTotal,
           preDepositPerPerson: record.settlement.preDepositPerPerson,
           virtualCardLast4: record.settlement.virtualCardLast4,
           virtualCardLimit: record.settlement.virtualCardLimit,
+          hostPayoutAccountMasked: record.settlement.hostPayoutAccountMasked,
+          hostPayoutAmount: record.settlement.hostPayoutAmount,
           actualFare: record.settlement.actualFare,
           actualPerPerson: record.settlement.actualPerPerson,
           refundPerPerson: record.settlement.refundPerPerson,
@@ -497,6 +692,7 @@ class MongoPrismaRoomRepository implements RoomRepository {
           },
         ],
         messages: [],
+        reviews: [],
       },
     });
     return mapPrismaRoom(created);
@@ -856,7 +1052,7 @@ class MongoPrismaRoomRepository implements RoomRepository {
       );
     }
 
-    const { nextSettlement, nextStatus, nextTotalFare } =
+    const { nextSettlement, nextStatus, nextTotalFare, clearReviews } =
       computeNextSettlementTransition(existing, input);
 
     const prisma = getPrismaClient();
@@ -865,14 +1061,18 @@ class MongoPrismaRoomRepository implements RoomRepository {
       data: {
         status: nextStatus,
         totalFare: nextTotalFare,
+        ...(clearReviews ? { reviews: [] } : {}),
         settlement: nextSettlement
           ? {
+              mode: nextSettlement.mode,
               stage: nextSettlement.stage,
               paidUserIds: nextSettlement.paidUserIds,
               preDepositTotal: nextSettlement.preDepositTotal,
               preDepositPerPerson: nextSettlement.preDepositPerPerson,
               virtualCardLast4: nextSettlement.virtualCardLast4,
               virtualCardLimit: nextSettlement.virtualCardLimit,
+              hostPayoutAccountMasked: nextSettlement.hostPayoutAccountMasked,
+              hostPayoutAmount: nextSettlement.hostPayoutAmount,
               actualFare: nextSettlement.actualFare,
               actualPerPerson: nextSettlement.actualPerPerson,
               refundPerPerson: nextSettlement.refundPerPerson,
@@ -888,6 +1088,130 @@ class MongoPrismaRoomRepository implements RoomRepository {
     });
 
     return mapPrismaRoom(updated);
+  }
+
+  async addReviewAtomic(
+    roomId: string,
+    input: CreateReviewInput
+  ): Promise<{ room: RoomDTO; review: RoomReviewDTO }> {
+    if (input.reviewerId === input.targetUserId) {
+      throw new RoomDomainError(
+        "VALIDATION_ERROR",
+        "자기 자신에게는 매너 평가를 남길 수 없습니다.",
+        400
+      );
+    }
+
+    if (!OBJECT_ID_PATTERN.test(roomId)) {
+      throw new RoomDomainError(
+        "ROOM_NOT_FOUND",
+        "존재하지 않는 동승 방입니다.",
+        404
+      );
+    }
+
+    const prisma = getPrismaClient();
+    const nowIso = new Date().toISOString();
+    const review: RoomReviewDTO = {
+      id: `rev-${crypto.randomBytes(5).toString("hex")}`,
+      reviewerId: input.reviewerId,
+      targetUserId: input.targetUserId,
+      tag: input.tag,
+      createdAt: nowIso,
+    };
+
+    const rawResult = (await prisma.$runCommandRaw({
+      findAndModify: "rooms",
+      query: {
+        _id: { $oid: roomId },
+        status: "COMPLETED",
+        "settlement.stage": "SETTLED",
+        "members.userId": { $all: [input.reviewerId, input.targetUserId] },
+        reviews: {
+          $not: {
+            $elemMatch: {
+              reviewerId: input.reviewerId,
+              targetUserId: input.targetUserId,
+            },
+          },
+        },
+      },
+      update: {
+        $push: {
+          reviews: {
+            id: review.id,
+            reviewerId: review.reviewerId,
+            targetUserId: review.targetUserId,
+            tag: review.tag,
+            createdAt: { $date: nowIso },
+          },
+        },
+        $inc: { "members.$[target].trustScore": 1 },
+        $set: { updatedAt: { $date: nowIso } },
+      },
+      arrayFilters: [
+        {
+          "target.userId": input.targetUserId,
+          "target.trustScore": { $lt: 100 },
+        },
+      ],
+      new: true,
+    })) as unknown as { value?: RawMongoRoomDoc | null };
+
+    if (!rawResult.value) {
+      const existing = await this.getRoomById(roomId);
+      if (!existing) {
+        throw new RoomDomainError(
+          "ROOM_NOT_FOUND",
+          "존재하지 않는 동승 방입니다.",
+          404
+        );
+      }
+      if (
+        existing.status !== "COMPLETED" ||
+        existing.settlement?.stage !== "SETTLED"
+      ) {
+        throw new RoomDomainError(
+          "ROOM_NOT_RECRUITING",
+          "정산이 완료된 택시팟에서만 매너 평가를 남길 수 있습니다.",
+          409
+        );
+      }
+      if (!existing.members.some((m) => m.userId === input.reviewerId)) {
+        throw new RoomDomainError(
+          "NOT_A_MEMBER",
+          "택시팟에 참여한 사용자만 매너 평가를 남길 수 있습니다.",
+          403
+        );
+      }
+      if (!existing.members.some((m) => m.userId === input.targetUserId)) {
+        throw new RoomDomainError(
+          "ROOM_NOT_FOUND",
+          "평가 대상 동승자를 찾을 수 없습니다.",
+          404
+        );
+      }
+      if (
+        existing.reviews.some(
+          (r) =>
+            r.reviewerId === input.reviewerId &&
+            r.targetUserId === input.targetUserId
+        )
+      ) {
+        throw new RoomDomainError(
+          "ALREADY_REVIEWED",
+          "이미 해당 동승자에게 매너 평가를 완료했습니다.",
+          409
+        );
+      }
+      throw new RoomDomainError(
+        "INTERNAL_ERROR",
+        "매너 평가 처리 중 일시적인 충돌이 발생했습니다.",
+        409
+      );
+    }
+
+    return { room: mapRawMongoRoom(rawResult.value), review };
   }
 }
 
@@ -921,6 +1245,7 @@ function cloneRoom(room: RoomDTO): RoomDTO {
     ...room,
     members: room.members.map((m) => ({ ...m })),
     messages: room.messages.map((msg) => ({ ...msg })),
+    reviews: room.reviews.map((rev) => ({ ...rev })),
     settlement: room.settlement
       ? {
           ...room.settlement,
@@ -986,6 +1311,7 @@ function createSeedRooms(): RoomDTO[] {
           "2번 출구 에스컬레이터 바로 앞에서 대기 중입니다!"
         ),
       ],
+      reviews: [],
       settlement: null,
       createdAt: now,
       updatedAt: now,
@@ -1009,6 +1335,7 @@ function createSeedRooms(): RoomDTO[] {
         buildMember("erica_user_04", "인공지능26", "PASSENGER", 37),
       ],
       messages: [],
+      reviews: [],
       settlement: null,
       createdAt: now,
       updatedAt: now,
@@ -1029,6 +1356,7 @@ function createSeedRooms(): RoomDTO[] {
       status: "RECRUITING",
       members: [buildMember("erica_host_03", "야간귀가러", "HOST", 40)],
       messages: [],
+      reviews: [],
       settlement: null,
       createdAt: now,
       updatedAt: now,
@@ -1146,6 +1474,7 @@ export class LocalAtomicRoomRepository implements RoomRepository {
         },
       ],
       messages: [],
+      reviews: [],
       settlement: null,
       createdAt: now,
       updatedAt: now,
@@ -1400,15 +1729,103 @@ export class LocalAtomicRoomRepository implements RoomRepository {
         );
       }
 
-      const { nextSettlement, nextStatus, nextTotalFare } =
+      const { nextSettlement, nextStatus, nextTotalFare, clearReviews } =
         computeNextSettlementTransition(room, input);
 
       room.settlement = nextSettlement;
       room.status = nextStatus;
       room.totalFare = nextTotalFare;
+      if (clearReviews) {
+        room.reviews = [];
+      }
       room.updatedAt = new Date().toISOString();
 
       return cloneRoom(room);
+    });
+  }
+
+  async addReviewAtomic(
+    roomId: string,
+    input: CreateReviewInput
+  ): Promise<{ room: RoomDTO; review: RoomReviewDTO }> {
+    return this.withRoomLock(roomId, async () => {
+      await Promise.resolve();
+      if (input.reviewerId === input.targetUserId) {
+        throw new RoomDomainError(
+          "VALIDATION_ERROR",
+          "자기 자신에게는 매너 평가를 남길 수 없습니다.",
+          400
+        );
+      }
+
+      const state = this.ensureSeeded();
+      const room = state.rooms.get(roomId);
+      if (!room) {
+        throw new RoomDomainError(
+          "ROOM_NOT_FOUND",
+          "존재하지 않는 동승 방입니다.",
+          404
+        );
+      }
+
+      if (
+        room.status !== "COMPLETED" ||
+        room.settlement?.stage !== "SETTLED"
+      ) {
+        throw new RoomDomainError(
+          "ROOM_NOT_RECRUITING",
+          "정산이 완료된 택시팟에서만 매너 평가를 남길 수 있습니다.",
+          409
+        );
+      }
+
+      if (!room.members.some((m) => m.userId === input.reviewerId)) {
+        throw new RoomDomainError(
+          "NOT_A_MEMBER",
+          "택시팟에 참여한 사용자만 매너 평가를 남길 수 있습니다.",
+          403
+        );
+      }
+
+      const targetMember = room.members.find(
+        (m) => m.userId === input.targetUserId
+      );
+      if (!targetMember) {
+        throw new RoomDomainError(
+          "ROOM_NOT_FOUND",
+          "평가 대상 동승자를 찾을 수 없습니다.",
+          404
+        );
+      }
+
+      if (
+        room.reviews.some(
+          (r) =>
+            r.reviewerId === input.reviewerId &&
+            r.targetUserId === input.targetUserId
+        )
+      ) {
+        throw new RoomDomainError(
+          "ALREADY_REVIEWED",
+          "이미 해당 동승자에게 매너 평가를 완료했습니다.",
+          409
+        );
+      }
+
+      const now = new Date().toISOString();
+      const review: RoomReviewDTO = {
+        id: `rev-${crypto.randomBytes(5).toString("hex")}`,
+        reviewerId: input.reviewerId,
+        targetUserId: input.targetUserId,
+        tag: input.tag,
+        createdAt: now,
+      };
+
+      room.reviews.push(review);
+      targetMember.trustScore = Math.min(100, targetMember.trustScore + 1);
+      room.updatedAt = now;
+
+      return { room: cloneRoom(room), review };
     });
   }
 }

@@ -36,7 +36,8 @@
 | `POST` | `/api/rooms/[id]/join` | 원자적 4인 정원 보장 동승 참여 | 60회 | `200`, `400`, `404`, `409`, `429` |
 | `POST` | `/api/rooms/[id]/leave` | 퇴장 · 방장 자동 위임 · 빈 방 종료 | 60회 | `200`, `400`, `403`, `404`, `429` |
 | `POST` | `/api/rooms/[id]/messages` | 간단 메모 채팅 전송 (참여자 전용) | 60회 | `201`, `400`, `403`, `404`, `429` |
-| `POST` | `/api/rooms/[id]/settlement` | 120% 예치·가상카드·OCR 정산 상태 전이 | 40회 | `200`, `400`, `403`, `404`, `409`, `429` |
+| `POST` | `/api/rooms/[id]/settlement` | 에스크로 투트랙 선택·120% 예치·OCR 정산 | 40회 | `200`, `400`, `403`, `404`, `409`, `429` |
+| `POST` | `/api/rooms/[id]/reviews` | 정산 완료 후 동승자 매너 평가 (+1 신뢰점수) | 40회 | `201`, `400`, `403`, `404`, `409`, `429` |
 | `POST` | `/api/rooms/quick-match` | 번개 자동 매칭 (출발 임박 빈 방 합류) | 40회 | `200`, `400`, `404`, `429` |
 
 ---
@@ -206,18 +207,36 @@
 ---
 
 ### 3.9 `POST /api/rooms/[id]/settlement`
-5단계 모의 정산 파이프라인의 상태 전이를 처리합니다. `action` 판별 유니온(Discriminated Union)으로 엄격 검증합니다.
+방장 선택형 **에스크로 투트랙 정산**(`HOST_CARD_ESCROW` 기본·추천 vs `VIRTUAL_CARD` 선택)의 상태 전이를 처리합니다. `action` 판별 유니온(Discriminated Union)으로 엄격 검증합니다.
 
 | `action` | 권한 | 동작 | 추가 필수 필드 |
 | --- | --- | --- | --- |
-| `pay_deposit` | 참여자 | 본인 120% 예치 완료 처리. 전원 예치 완료 시 `VIRTUAL_CARD_ISSUED` 자동 전이 | `userId` |
-| `demo_complete_all_deposits` | 참여자 | 시연용 전원 예치 일괄 완료 및 1회용 가상카드 즉시 발급 | `userId` |
-| `submit_ocr_receipt` | **방장 전용** | 실결제 요금 1/N 재계산, 차액 자동 환급(또는 비상 예치금 보전), `SETTLED` 및 방 `COMPLETED` 전이 | `userId`, `actualFare` (`1,000~100,000` 정수), `ocrScenarioLabel`(선택) |
-| `reset_demo` | 방장/참여자 | 발표 시연 재실행을 위해 정산 상태 초기화 (`settlement: null`, `status: "MATCHED"`) | `userId` |
+| `select_mode` | **방장 전용** | 예치 시작 전(`IDLE`) 정산 트랙 전환 (`HOST_CARD_ESCROW` \| `VIRTUAL_CARD`) | `userId`, `mode` |
+| `pay_deposit` | 참여자 | 본인 120% 예치 완료 처리. 트랙 1은 **동승자만** 예치(방장 선결제 0원) → `HOST_ESCROW_READY`, 트랙 2는 전원 예치 → `VIRTUAL_CARD_ISSUED` | `userId` |
+| `demo_complete_all_deposits` | 참여자 | 시연용 일괄 예치 완료 (트랙 1: 동승자 전원, 트랙 2: 참여자 전원) | `userId` |
+| `submit_ocr_receipt` | **방장 전용** | 실결제 요금 1/N 재계산, 트랙 1은 방장 계좌 자동 입금(`hostPayoutAmount`) + 동승자 환급, 트랙 2는 전원 차액 환급 후 `SETTLED` / `COMPLETED` 전이 | `userId`, `actualFare` (`1,000~100,000` 정수), `ocrScenarioLabel`(선택) |
+| `reset_demo` | 참여자 | 발표 시연 재실행을 위해 정산·매너 평가 상태 초기화 (`settlement: null`, `reviews: []`, `status: "MATCHED"`) | `userId` |
 
 ---
 
-### 3.10 `POST /api/rooms/quick-match`
+### 3.10 `POST /api/rooms/[id]/reviews`
+정산이 완료된(`COMPLETED` & `SETTLED`) 택시팟에서 함께 탄 동승자에게 매너 칭찬 평가를 남기고, 대상자의 신뢰점수(`trustScore`)를 원자적으로 `+1`(최대 100점) 상승시킵니다.
+
+**Request Body**
+```json
+{
+  "reviewerId": "erica_seungjun",
+  "targetUserId": "erica_jiwoo",
+  "tag": "ON_TIME"
+}
+```
+- `tag`: `"ON_TIME"`(시간 약속 준수) | `"KIND_RIDE"`(친절한 동승) | `"FAST_SETTLEMENT"`(빠른 정산)
+- **보안·무결성 규칙**: 자기 자신 평가 `400 VALIDATION_ERROR`, 비참여자 `403 NOT_A_MEMBER`, 정산 미완료 방 `409`, 동일 대상 중복 평가 `409 ALREADY_REVIEWED` (MongoDB 단일 문서 `findAndModify` + `$not: { $elemMatch }`로 동시 연타 중복 원천 차단)
+- **Response (`201 Created`)**: `{ ok: true, mode, room, review }`
+
+---
+
+### 3.11 `POST /api/rooms/quick-match`
 현재 모집 중(`RECRUITING`)이고 본인이 아직 참여하지 않은 방 중 **출발 시각이 가장 임박한 빈 방**에 원자적으로 즉시 합류합니다.
 
 **Request Body**
@@ -245,6 +264,7 @@
 | `409` | `ROOM_FULL` | 최대 정원 도달 (원자적 경합 차단) |
 | `409` | `ROOM_CLOSED` | 이미 마감·종료된 방 |
 | `409` | `ALREADY_JOINED` | 이미 참여 중인 사용자의 중복 요청 |
+| `409` | `ALREADY_REVIEWED` | 이미 매너 평가를 완료한 대상에 대한 중복 평가 시도 |
 | `409` | `INVALID_SETTLEMENT_STATE` | 잘못된 정산 단계 전이 시도 (예: 가상카드 발급 전 OCR 제출) |
 | `413` | `PAYLOAD_TOO_LARGE` | JSON 요청 본문 16KB 초과 |
 | `429` | `RATE_LIMITED` | 단시간 과다 요청으로 Rate Limiter 차단 |

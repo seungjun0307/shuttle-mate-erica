@@ -143,7 +143,37 @@ export const updateTaxiPlateSchema = z
   })
   .strict();
 
+export const settlementModeSchema = z.enum([
+  "HOST_CARD_ESCROW",
+  "VIRTUAL_CARD",
+]);
+
+export const reviewTagSchema = z.enum([
+  "ON_TIME",
+  "KIND_RIDE",
+  "FAST_SETTLEMENT",
+]);
+
+export const createReviewSchema = z
+  .object({
+    reviewerId: userIdSchema,
+    targetUserId: userIdSchema,
+    tag: reviewTagSchema,
+  })
+  .strict()
+  .refine((data) => data.reviewerId !== data.targetUserId, {
+    message: "자기 자신에게는 매너 평가를 남길 수 없습니다.",
+    path: ["targetUserId"],
+  });
+
 export const settlementActionSchema = z.discriminatedUnion("action", [
+  z
+    .object({
+      action: z.literal("select_mode"),
+      userId: userIdSchema,
+      mode: settlementModeSchema,
+    })
+    .strict(),
   z
     .object({
       action: z.literal("pay_deposit"),
@@ -184,5 +214,6 @@ export type LeaveRoomInput = z.infer<typeof leaveRoomSchema>;
 export type QuickMatchInput = z.infer<typeof quickMatchSchema>;
 export type CreateMessageInput = z.infer<typeof createMessageSchema>;
 export type UpdateTaxiPlateInput = z.infer<typeof updateTaxiPlateSchema>;
+export type CreateReviewInput = z.infer<typeof createReviewSchema>;
 export type SettlementActionInput = z.infer<typeof settlementActionSchema>;
 export type ListRoomsQuery = z.infer<typeof listRoomsQuerySchema>;

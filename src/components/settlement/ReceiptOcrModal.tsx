@@ -17,12 +17,14 @@ import {
   calculateFinalSettlement,
   validateReceiptFileMeta,
   type ReceiptOcrPreset,
+  type SettlementMode,
 } from "@/lib/settlement";
 import { cn } from "@/lib/cn";
 
 interface ReceiptOcrModalProps {
   open: boolean;
   onClose: () => void;
+  mode: SettlementMode;
   routeLabel: string;
   estimatedFare: number;
   memberCount: number;
@@ -35,6 +37,7 @@ interface ReceiptOcrModalProps {
 export function ReceiptOcrModal({
   open,
   onClose,
+  mode,
   routeLabel,
   estimatedFare,
   memberCount,
@@ -130,7 +133,9 @@ export function ReceiptOcrModal({
     estimatedFare,
     memberCount,
     actualFare: selectedPreset.actualFare,
+    mode,
   });
+  const isHostEscrow = mode === "HOST_CARD_ESCROW";
 
   const handleConfirm = async () => {
     if (submitting) return;
@@ -361,17 +366,29 @@ export function ReceiptOcrModal({
               <div className="flex flex-col justify-between rounded-xl border border-sand-200 bg-white p-3.5 text-xs sm:col-span-3">
                 <div className="space-y-1.5">
                   <div className="flex justify-between text-ink-500">
-                    <span>최초 120% 선결제 (1인)</span>
+                    <span>
+                      {isHostEscrow
+                        ? "동승자 1인 사전 예치"
+                        : "최초 120% 선결제 (1인)"}
+                    </span>
                     <span className="tnum line-through">
-                      {calc.preDepositPerPerson.toLocaleString("ko-KR")}원 취소
+                      {calc.preDepositPerPerson.toLocaleString("ko-KR")}원
                     </span>
                   </div>
                   <div className="flex justify-between font-semibold text-ink-900">
-                    <span>실요금 1/N 최종 재결제 ({memberCount}인)</span>
+                    <span>실요금 1/N 확정 ({memberCount}인)</span>
                     <span className="tnum">
                       {calc.actualPerPerson.toLocaleString("ko-KR")}원
                     </span>
                   </div>
+                  {isHostEscrow && (
+                    <div className="flex justify-between font-semibold text-accent-blue">
+                      <span>방장 계좌 자동 입금 ({calc.passengerCount}명분)</span>
+                      <span className="tnum">
+                        +{calc.hostPayoutAmount.toLocaleString("ko-KR")}원
+                      </span>
+                    </div>
+                  )}
                 </div>
 
                 <div
