@@ -109,7 +109,7 @@ npm run dev
 
 ### 6.3 테스트 및 품질 검증
 ```bash
-npm test            # 셔틀 로직(8건) + 동시성·보안·핀테크 FSM·원장 롤백·매너 평가(16건) 총 24건 테스트
+npm test            # 셔틀 로직(8건) + 동시성·보안·핀테크 FSM·원장 롤백·매너 평가(17건) 총 25건 테스트
 npm run lint        # ESLint 정적 분석
 npm run typecheck   # TypeScript Strict 타입 검사
 npm run build       # 프로덕션 빌드 검증

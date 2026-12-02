@@ -239,7 +239,15 @@
 
 ---
 
-### 3.11 `POST /api/rooms/quick-match`
+### 3.11 `GET /api/users/[userId]/trust`
+학우의 누적 신뢰점수 가산점을 조회합니다. (매너 평가 `+1`, 택시 번호판 등록 `+1` 등이 영구 원장 `user_trust`에 누적, 상한 60점)
+- 실효 신뢰점수 = 학우 기본 점수 + `bonus` (최대 100점)
+- **Response (`200`)**: `{ ok: true, mode, userId, bonus }`
+- 시연 학우 프로필 전환 화면과 상단 세션이 8초 주기로 동기화합니다.
+
+---
+
+### 3.12 `POST /api/rooms/quick-match`
 현재 모집 중(`RECRUITING`)이고 본인이 아직 참여하지 않은 방 중 **출발 시각이 가장 임박한 빈 방**에 원자적으로 즉시 합류합니다.
 
 **Request Body**

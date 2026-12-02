@@ -11,6 +11,10 @@ import {
   X,
 } from "lucide-react";
 import { useUserSession } from "@/components/auth/UserSessionProvider";
+import {
+  roundUpToStep,
+  TimeWheelPicker,
+} from "@/components/ui/TimeWheelPicker";
 import { useToast } from "@/components/ui/ToastProvider";
 import { ERICA_LANDMARKS } from "@/lib/mobility";
 import type { RoomDTO, RoomDirection } from "@/lib/rooms/types";
@@ -26,9 +30,13 @@ interface CreateRoomModalProps {
 
 const CAPACITY_OPTIONS = [2, 3, 4] as const;
 
+function getNowKst(): string {
+  return getKstClock(new Date()).formattedTime;
+}
+
 function getDefaultDepartureTimeKst(): string {
   const tenMinutesLater = new Date(Date.now() + 10 * 60 * 1000);
-  return getKstClock(tenMinutesLater).formattedTime;
+  return roundUpToStep(getKstClock(tenMinutesLater).formattedTime);
 }
 
 export function CreateRoomModal({
@@ -49,6 +57,14 @@ export function CreateRoomModal({
   const [memo, setMemo] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [nowKst, setNowKst] = useState(() => getNowKst());
+
+  useEffect(() => {
+    if (!open) return;
+    setNowKst(getNowKst());
+    const id = window.setInterval(() => setNowKst(getNowKst()), 30_000);
+    return () => window.clearInterval(id);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -308,26 +324,24 @@ export function CreateRoomModal({
             </div>
           </div>
 
-          {/* 출발 시각 & 모집 정원 (2~4인) */}
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <div>
-              <label
-                htmlFor="room-departure-time"
-                className="flex items-center gap-1 text-xs font-semibold text-ink-700"
-              >
-                <Clock className="h-3.5 w-3.5 text-ink-400" />
-                <span>출발 예정 시각</span>
-              </label>
-              <input
-                id="room-departure-time"
-                type="time"
-                required
-                value={departureTime}
-                onChange={(e) => setDepartureTime(e.target.value)}
-                className="tnum mt-1.5 w-full rounded-xl border border-sand-300 bg-sand-50/70 px-3 py-2 text-xs font-semibold text-ink-900 outline-none transition focus:border-ink-900 focus:bg-white"
-              />
-            </div>
+          {/* 출발 시각 (휠 다이얼 피커) */}
+          <div>
+            <span className="flex items-center gap-1 text-xs font-semibold text-ink-700">
+              <Clock className="h-3.5 w-3.5 text-ink-400" />
+              <span>출발 예정 시각</span>
+              <span className="font-normal text-ink-400">
+                · 휠을 돌리거나 빠른 선택을 눌러주세요
+              </span>
+            </span>
+            <TimeWheelPicker
+              value={departureTime}
+              onChange={setDepartureTime}
+              nowHHMM={nowKst}
+            />
+          </div>
 
+          {/* 모집 정원 (2~4인) */}
+          <div>
             <div>
               <span className="flex items-center gap-1 text-xs font-semibold text-ink-700">
                 <Users className="h-3.5 w-3.5 text-ink-400" />
@@ -350,6 +364,10 @@ export function CreateRoomModal({
                   </button>
                 ))}
               </div>
+              <p className="mt-1.5 text-[11px] text-ink-400">
+                최대 인원이에요. 2명 이상 모이면 방장이 언제든 현재 인원으로
+                모집을 마감하고 출발할 수 있어요.
+              </p>
             </div>
           </div>
 

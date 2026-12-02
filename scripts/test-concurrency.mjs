@@ -982,3 +982,69 @@ test("불변식 ④(이상 고액 차단 & 0원 오차) & 불변식 ⑤(비데�
     (err) => err.statusCode === 409
   );
 });
+
+test("신뢰점수 영구 원장: 매너 평가 +1이 방 초기화 이후에도 학우 프로필(누적 가산점)에 유지·누적된다", async () => {
+  repo.resetForTesting(false);
+  const room = await repo.createRoom({
+    direction: "toCampus",
+    origin: "한대앞역 2번 출구",
+    destination: "셔틀콕",
+    departureTime: "08:50",
+    memo: "신뢰점수 원장 테스트",
+    maxCapacity: 3,
+    estimatedFare: 6000,
+    host: { userId: "erica_seungjun", nickname: "승준", trustScore: 44 },
+  });
+  await repo.joinRoomAtomic(room.id, { userId: "erica_jiwoo", nickname: "지우", trustScore: 41 });
+  await repo.joinRoomAtomic(room.id, { userId: "erica_juno", nickname: "준오", trustScore: 40 });
+
+  assert.equal(await repo.getUserTrustBonus("erica_jiwoo"), 0);
+
+  await repo.processSettlementActionAtomic(room.id, {
+    action: "demo_complete_all_deposits",
+    userId: "erica_seungjun",
+  });
+  await repo.processSettlementActionAtomic(room.id, {
+    action: "submit_ocr_receipt",
+    userId: "erica_seungjun",
+    actualFare: 5400,
+    ocrScenarioLabel: "신뢰점수 원장 테스트 정산",
+  });
+
+  // 승준·준오가 지우를 칭찬 -> 지우 누적 가산점 +2
+  const r1 = await repo.addReviewAtomic(room.id, {
+    reviewerId: "erica_seungjun",
+    targetUserId: "erica_jiwoo",
+    tag: "ON_TIME",
+  });
+  assert.equal(r1.targetTrustBonus, 1);
+  const r2 = await repo.addReviewAtomic(room.id, {
+    reviewerId: "erica_juno",
+    targetUserId: "erica_jiwoo",
+    tag: "KIND_RIDE",
+  });
+  assert.equal(r2.targetTrustBonus, 2);
+  assert.equal(await repo.getUserTrustBonus("erica_jiwoo"), 2);
+
+  // 중복 평가는 차단되고 가산점은 증가하지 않음
+  await assert.rejects(
+    () =>
+      repo.addReviewAtomic(room.id, {
+        reviewerId: "erica_seungjun",
+        targetUserId: "erica_jiwoo",
+        tag: "FAST_SETTLEMENT",
+      }),
+    (err) => err.code === "ALREADY_REVIEWED"
+  );
+  assert.equal(await repo.getUserTrustBonus("erica_jiwoo"), 2);
+
+  // 시연 초기화로 방 평가 내역이 지워져도 프로필 누적 신뢰점수는 유지
+  await repo.processSettlementActionAtomic(room.id, {
+    action: "reset_demo",
+    userId: "erica_seungjun",
+  });
+  assert.equal(await repo.getUserTrustBonus("erica_jiwoo"), 2);
+
+  // 실효 신뢰점수 = 기본 41 + 가산점 2 = 43
+  assert.equal(Math.min(100, 41 + (await repo.getUserTrustBonus("erica_jiwoo"))), 43);
+});

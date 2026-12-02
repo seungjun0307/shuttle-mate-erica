@@ -66,10 +66,18 @@ export interface RoomRepository {
   addReviewAtomic(
     roomId: string,
     input: CreateReviewInput
-  ): Promise<{ room: RoomDTO; review: RoomReviewDTO }>;
+  ): Promise<{
+    room: RoomDTO;
+    review: RoomReviewDTO;
+    targetTrustBonus: number;
+  }>;
+  getUserTrustBonus(userId: string): Promise<number>;
 }
 
 const OBJECT_ID_PATTERN = /^[a-fA-F0-9]{24}$/;
+
+/** 학우 1인이 누적할 수 있는 신뢰점수 가산점 상한 (기본 점수 + 가산점 ≤ 100 유지) */
+export const MAX_TRUST_BONUS = 60;
 
 const HARD_LOCKED_STAGES: ReadonlySet<SettlementStage> =
   new Set<SettlementStage>([
@@ -1346,6 +1354,24 @@ function mapPrismaRoom(record: {
 class MongoPrismaRoomRepository implements RoomRepository {
   public readonly mode: StorageMode = "mongodb";
 
+  async getUserTrustBonus(userId: string): Promise<number> {
+    const prisma = getPrismaClient();
+    const row = await prisma.userTrust.findUnique({ where: { userId } });
+    return row?.bonus ?? 0;
+  }
+
+  private async bumpUserTrustBonus(userId: string): Promise<number> {
+    const prisma = getPrismaClient();
+    const current = await this.getUserTrustBonus(userId);
+    if (current >= MAX_TRUST_BONUS) return current;
+    const row = await prisma.userTrust.upsert({
+      where: { userId },
+      create: { userId, bonus: 1 },
+      update: { bonus: { increment: 1 } },
+    });
+    return row.bonus;
+  }
+
   async listRooms(filter?: RoomListFilter): Promise<RoomDTO[]> {
     const prisma = getPrismaClient();
     const where: Prisma.RoomWhereInput = {};
@@ -1857,6 +1883,10 @@ class MongoPrismaRoomRepository implements RoomRepository {
       },
     });
 
+    if (trustBonusApplied) {
+      await this.bumpUserTrustBonus(existing.hostId);
+    }
+
     return { room: mapPrismaRoom(updated), trustBonusApplied };
   }
 
@@ -1949,7 +1979,11 @@ class MongoPrismaRoomRepository implements RoomRepository {
   async addReviewAtomic(
     roomId: string,
     input: CreateReviewInput
-  ): Promise<{ room: RoomDTO; review: RoomReviewDTO }> {
+  ): Promise<{
+    room: RoomDTO;
+    review: RoomReviewDTO;
+    targetTrustBonus: number;
+  }> {
     if (input.reviewerId === input.targetUserId) {
       throw new RoomDomainError(
         "VALIDATION_ERROR",
@@ -2067,7 +2101,10 @@ class MongoPrismaRoomRepository implements RoomRepository {
       );
     }
 
-    return { room: mapRawMongoRoom(rawResult.value), review };
+    // 방 단위 중복 방지가 통과한 1회에 한해 영구 신뢰점수 원장에 +1 반영
+    const targetTrustBonus = await this.bumpUserTrustBonus(input.targetUserId);
+
+    return { room: mapRawMongoRoom(rawResult.value), review, targetTrustBonus };
   }
 }
 
@@ -2078,6 +2115,7 @@ class MongoPrismaRoomRepository implements RoomRepository {
 interface LocalStoreState {
   rooms: Map<string, RoomDTO>;
   locks: Map<string, Promise<void>>;
+  trustBonus?: Map<string, number>;
   seeded: boolean;
 }
 
@@ -2266,12 +2304,32 @@ export class LocalAtomicRoomRepository implements RoomRepository {
     const state = getLocalStoreState();
     state.rooms.clear();
     state.locks.clear();
+    state.trustBonus = new Map<string, number>();
     state.seeded = true;
     if (seed) {
       for (const room of createSeedRooms()) {
         state.rooms.set(room.id, room);
       }
     }
+  }
+
+  private getTrustMap(): Map<string, number> {
+    const state = this.ensureSeeded();
+    if (!state.trustBonus) {
+      state.trustBonus = new Map<string, number>();
+    }
+    return state.trustBonus;
+  }
+
+  async getUserTrustBonus(userId: string): Promise<number> {
+    return this.getTrustMap().get(userId) ?? 0;
+  }
+
+  private bumpUserTrustBonus(userId: string): number {
+    const map = this.getTrustMap();
+    const next = Math.min(MAX_TRUST_BONUS, (map.get(userId) ?? 0) + 1);
+    map.set(userId, next);
+    return next;
   }
 
   async listRooms(filter?: RoomListFilter): Promise<RoomDTO[]> {
@@ -2630,6 +2688,7 @@ export class LocalAtomicRoomRepository implements RoomRepository {
         if (host) {
           host.trustScore = Math.min(100, host.trustScore + 1);
         }
+        this.bumpUserTrustBonus(room.hostId);
       }
       room.updatedAt = new Date().toISOString();
 
@@ -2684,7 +2743,11 @@ export class LocalAtomicRoomRepository implements RoomRepository {
   async addReviewAtomic(
     roomId: string,
     input: CreateReviewInput
-  ): Promise<{ room: RoomDTO; review: RoomReviewDTO }> {
+  ): Promise<{
+    room: RoomDTO;
+    review: RoomReviewDTO;
+    targetTrustBonus: number;
+  }> {
     return this.withRoomLock(roomId, async () => {
       await Promise.resolve();
       if (input.reviewerId === input.targetUserId) {
@@ -2762,7 +2825,9 @@ export class LocalAtomicRoomRepository implements RoomRepository {
       targetMember.trustScore = Math.min(100, targetMember.trustScore + 1);
       room.updatedAt = now;
 
-      return { room: cloneRoom(room), review };
+      const targetTrustBonus = this.bumpUserTrustBonus(input.targetUserId);
+
+      return { room: cloneRoom(room), review, targetTrustBonus };
     });
   }
 }

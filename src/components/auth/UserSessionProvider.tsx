@@ -9,18 +9,22 @@ import {
   type ReactNode,
 } from "react";
 import { isHanyangEmail, maskEmail } from "@/lib/privacy";
+import { computeEffectiveTrust, fetchUserTrustBonus } from "@/lib/trust";
 
 export interface UserSessionProfile {
   userId: string;
   nickname: string;
   maskedEmail: string;
+  /** 실효 신뢰점수 = baseTrustScore + 서버 누적 가산점(매너 평가 등) */
   trustScore: number;
+  baseTrustScore: number;
   verified: boolean;
 }
 
 interface UserSessionContextValue {
   user: UserSessionProfile;
   ready: boolean;
+  refreshTrust: () => Promise<void>;
   updateProfile: (params: {
     nickname: string;
     email?: string;
@@ -34,12 +38,14 @@ interface UserSessionContextValue {
 }
 
 const SESSION_STORAGE_KEY = "shuttle_mate_erica_session_v1";
+const TRUST_SYNC_INTERVAL_MS = 8000;
 
 const DEFAULT_FALLBACK_PROFILE: UserSessionProfile = {
   userId: "erica_guest",
   nickname: "에리카학우",
   maskedEmail: "er***@hanyang.ac.kr",
   trustScore: 39,
+  baseTrustScore: 39,
   verified: true,
 };
 
@@ -79,6 +85,7 @@ function createRandomTabProfile(): UserSessionProfile {
     nickname: `에리카학우${randomSuffix}`,
     maskedEmail: `hy***@hanyang.ac.kr`,
     trustScore: 39,
+    baseTrustScore: 39,
     verified: true,
   };
 }
@@ -93,12 +100,17 @@ export function UserSessionProvider({ children }: { children: ReactNode }) {
       if (saved) {
         const parsed = JSON.parse(saved) as Partial<UserSessionProfile>;
         if (parsed.userId && parsed.nickname) {
+          const savedTrust =
+            typeof parsed.trustScore === "number" ? parsed.trustScore : 39;
           setUser({
             userId: parsed.userId,
             nickname: parsed.nickname,
             maskedEmail: parsed.maskedEmail ?? "hy***@hanyang.ac.kr",
-            trustScore:
-              typeof parsed.trustScore === "number" ? parsed.trustScore : 39,
+            trustScore: savedTrust,
+            baseTrustScore:
+              typeof parsed.baseTrustScore === "number"
+                ? parsed.baseTrustScore
+                : savedTrust,
             verified: Boolean(parsed.verified ?? true),
           });
           setReady(true);
@@ -123,6 +135,63 @@ export function UserSessionProvider({ children }: { children: ReactNode }) {
       // sessionStorage가 차단된 환경에서는 메모리 상태로만 유지
     }
   }, []);
+
+  const syncTrust = useCallback(
+    async (signal?: AbortSignal) => {
+      const targetUserId = user.userId;
+      const baseTrust = user.baseTrustScore;
+      const bonus = await fetchUserTrustBonus(targetUserId, signal);
+      if (bonus === null) return;
+      const effective = computeEffectiveTrust(baseTrust, bonus);
+
+      setUser((prev) => {
+        if (prev.userId !== targetUserId || prev.trustScore === effective) {
+          return prev;
+        }
+        const next = { ...prev, trustScore: effective };
+        try {
+          window.sessionStorage.setItem(
+            SESSION_STORAGE_KEY,
+            JSON.stringify(next)
+          );
+        } catch {
+          // 무시
+        }
+        return next;
+      });
+    },
+    [user.userId, user.baseTrustScore]
+  );
+
+  // 서버 누적 신뢰점수(매너 평가 등)를 주기적으로 · 포커스 복귀 시 동기화
+  useEffect(() => {
+    if (!ready) return;
+    const controller = new AbortController();
+    void syncTrust(controller.signal);
+
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void syncTrust(controller.signal);
+      }
+    }, TRUST_SYNC_INTERVAL_MS);
+
+    const onVisible = () => {
+      if (document.visibilityState === "visible") {
+        void syncTrust(controller.signal);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
+
+    return () => {
+      controller.abort();
+      window.clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [ready, syncTrust]);
+
+  const refreshTrust = useCallback(async () => {
+    await syncTrust();
+  }, [syncTrust]);
 
   const updateProfile = useCallback(
     ({ nickname, email }: { nickname: string; email?: string }) => {
@@ -172,6 +241,7 @@ export function UserSessionProvider({ children }: { children: ReactNode }) {
         nickname: persona.nickname,
         maskedEmail: maskEmail(persona.email),
         trustScore: persona.trustScore,
+        baseTrustScore: persona.trustScore,
         verified: true,
       });
     },
@@ -180,7 +250,7 @@ export function UserSessionProvider({ children }: { children: ReactNode }) {
 
   return (
     <UserSessionContext.Provider
-      value={{ user, ready, updateProfile, switchDemoPersona }}
+      value={{ user, ready, refreshTrust, updateProfile, switchDemoPersona }}
     >
       {children}
     </UserSessionContext.Provider>

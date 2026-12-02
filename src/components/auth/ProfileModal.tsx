@@ -7,6 +7,7 @@ import {
   useUserSession,
 } from "@/components/auth/UserSessionProvider";
 import { useToast } from "@/components/ui/ToastProvider";
+import { computeEffectiveTrust, fetchUserTrustBonus } from "@/lib/trust";
 import { cn } from "@/lib/cn";
 
 interface ProfileModalProps {
@@ -15,12 +16,16 @@ interface ProfileModalProps {
 }
 
 export function ProfileModal({ open, onClose }: ProfileModalProps) {
-  const { user, updateProfile, switchDemoPersona } = useUserSession();
+  const { user, updateProfile, switchDemoPersona, refreshTrust } =
+    useUserSession();
   const { showToast } = useToast();
 
   const [nickname, setNickname] = useState(user.nickname);
   const [email, setEmail] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
+  const [personaBonuses, setPersonaBonuses] = useState<Record<string, number>>(
+    {}
+  );
 
   useEffect(() => {
     if (open) {
@@ -29,6 +34,34 @@ export function ProfileModal({ open, onClose }: ProfileModalProps) {
       setFormError(null);
     }
   }, [open, user.nickname]);
+
+  // 모달이 열릴 때마다 시연 학우 4명의 누적 신뢰점수(매너 평가 반영분)를 서버에서 최신화
+  useEffect(() => {
+    if (!open) return;
+    const controller = new AbortController();
+    void refreshTrust();
+
+    void Promise.all(
+      DEMO_PERSONAS.map(async (persona) => {
+        const bonus = await fetchUserTrustBonus(
+          persona.userId,
+          controller.signal
+        );
+        return [persona.userId, bonus] as const;
+      })
+    ).then((entries) => {
+      if (controller.signal.aborted) return;
+      const next: Record<string, number> = {};
+      for (const [id, bonus] of entries) {
+        if (bonus !== null) next[id] = bonus;
+      }
+      setPersonaBonuses(next);
+    });
+
+    return () => controller.abort();
+    // refreshTrust는 user 변경 시 재생성되므로 모달 오픈 시점에만 실행
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -166,38 +199,59 @@ export function ProfileModal({ open, onClose }: ProfileModalProps) {
               <span className="text-ink-400">탭별 독립 세션</span>
             </div>
             <div className="grid grid-cols-2 gap-1.5">
-              {DEMO_PERSONAS.map((persona) => (
-                <button
-                  key={persona.userId}
-                  type="button"
-                  onClick={() => {
-                    switchDemoPersona(persona);
-                    showToast(
-                      `${persona.nickname} 계정으로 전환했습니다.`,
-                      "success"
-                    );
-                    onClose();
-                  }}
-                  className={cn(
-                    "rounded-xl border px-3 py-2 text-left text-[11px] transition active:scale-[0.98]",
-                    user.userId === persona.userId
-                      ? "border-ink-900 bg-ink-900 font-semibold text-white"
-                      : "border-sand-200 bg-sand-50 text-ink-700 hover:border-sand-300 hover:bg-white"
-                  )}
-                >
-                  <div className="truncate font-semibold">{persona.nickname}</div>
-                  <div
+              {DEMO_PERSONAS.map((persona) => {
+                const bonus = personaBonuses[persona.userId] ?? 0;
+                const effectiveTrust = computeEffectiveTrust(
+                  persona.trustScore,
+                  bonus
+                );
+                return (
+                  <button
+                    key={persona.userId}
+                    type="button"
+                    onClick={() => {
+                      switchDemoPersona(persona);
+                      showToast(
+                        `${persona.nickname} 계정으로 전환했습니다.`,
+                        "success"
+                      );
+                      onClose();
+                    }}
                     className={cn(
-                      "tnum text-[10px]",
+                      "rounded-xl border px-3 py-2 text-left text-[11px] transition active:scale-[0.98]",
                       user.userId === persona.userId
-                        ? "text-sand-300"
-                        : "text-ink-400"
+                        ? "border-ink-900 bg-ink-900 font-semibold text-white"
+                        : "border-sand-200 bg-sand-50 text-ink-700 hover:border-sand-300 hover:bg-white"
                     )}
                   >
-                    신뢰 {persona.trustScore}점
-                  </div>
-                </button>
-              ))}
+                    <div className="truncate font-semibold">
+                      {persona.nickname}
+                    </div>
+                    <div
+                      className={cn(
+                        "tnum flex items-center gap-1 text-[10px]",
+                        user.userId === persona.userId
+                          ? "text-sand-300"
+                          : "text-ink-400"
+                      )}
+                    >
+                      <span>신뢰 {effectiveTrust}점</span>
+                      {bonus > 0 && (
+                        <span
+                          className={cn(
+                            "rounded px-1 font-bold",
+                            user.userId === persona.userId
+                              ? "bg-emerald-400/25 text-emerald-200"
+                              : "bg-emerald-100 text-emerald-700"
+                          )}
+                        >
+                          +{bonus}
+                        </span>
+                      )}
+                    </div>
+                  </button>
+                );
+              })}
             </div>
           </div>
 

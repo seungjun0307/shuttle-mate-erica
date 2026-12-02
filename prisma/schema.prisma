@@ -112,6 +112,16 @@ type RoomSettlement {
   updatedAt               DateTime
 }
 
+// 학우별 신뢰점수 누적 가산점 원장 (매너 평가 · 택시 번호판 등록 등). 기본 점수 + bonus = 실효 신뢰점수
+model UserTrust {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId    String   @unique
+  bonus     Int      @default(0)
+  updatedAt DateTime @updatedAt
+
+  @@map("user_trust")
+}
+
 model Room {
   id            String          @id @default(auto()) @map("_id") @db.ObjectId
   hostId        String

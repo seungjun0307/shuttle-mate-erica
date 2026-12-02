@@ -31,6 +31,7 @@ export async function POST(request: Request, { params }: RouteParams) {
         mode: repo.mode,
         room: result.room,
         review: result.review,
+        targetTrustBonus: result.targetTrustBonus,
       },
       201
     );
