@@ -24,6 +24,8 @@ export interface UserSessionProfile {
 interface UserSessionContextValue {
   user: UserSessionProfile;
   ready: boolean;
+  canChangeNickname: boolean;
+  nicknameChangedAt: string | null;
   refreshTrust: () => Promise<void>;
   updateProfile: (params: {
     nickname: string;
@@ -38,7 +40,43 @@ interface UserSessionContextValue {
 }
 
 const SESSION_STORAGE_KEY = "shuttle_mate_erica_session_v1";
+const NICKNAME_LIMIT_STORAGE_KEY = "shuttle_mate_erica_nick_limits_v1";
+const NICKNAME_COOLDOWN_MS = 30 * 24 * 60 * 60 * 1000;
 const TRUST_SYNC_INTERVAL_MS = 8000;
+
+function readNicknameLimitMap(): Record<string, string> {
+  try {
+    const raw = window.localStorage.getItem(NICKNAME_LIMIT_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, string>;
+    }
+    return {};
+  } catch {
+    return {};
+  }
+}
+
+function getNicknameChangedAt(userId: string): string | null {
+  const map = readNicknameLimitMap();
+  const iso = map[userId];
+  if (typeof iso !== "string") return null;
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return null;
+  if (Date.now() - ts >= NICKNAME_COOLDOWN_MS) return null;
+  return iso;
+}
+
+function recordNicknameChangedAt(userId: string, iso: string): void {
+  try {
+    const map = readNicknameLimitMap();
+    map[userId] = iso;
+    window.localStorage.setItem(NICKNAME_LIMIT_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // localStorage가 차단된 환경에서는 무시
+  }
+}
 
 const DEFAULT_FALLBACK_PROFILE: UserSessionProfile = {
   userId: "erica_guest",
@@ -93,6 +131,9 @@ function createRandomTabProfile(): UserSessionProfile {
 export function UserSessionProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<UserSessionProfile>(DEFAULT_FALLBACK_PROFILE);
   const [ready, setReady] = useState(false);
+  const [nicknameChangedAt, setNicknameChangedAt] = useState<string | null>(
+    null
+  );
 
   useEffect(() => {
     try {
@@ -193,6 +234,11 @@ export function UserSessionProvider({ children }: { children: ReactNode }) {
     await syncTrust();
   }, [syncTrust]);
 
+  useEffect(() => {
+    if (!ready) return;
+    setNicknameChangedAt(getNicknameChangedAt(user.userId));
+  }, [ready, user.userId]);
+
   const updateProfile = useCallback(
     ({ nickname, email }: { nickname: string; email?: string }) => {
       const trimmedNick = nickname.replace(/[<>]/g, "").trim();
@@ -200,6 +246,14 @@ export function UserSessionProvider({ children }: { children: ReactNode }) {
         return {
           ok: false,
           error: "닉네임은 2~16자 이내로 입력해 주세요.",
+        };
+      }
+
+      const isChangingNickname = trimmedNick !== user.nickname;
+      if (isChangingNickname && getNicknameChangedAt(user.userId)) {
+        return {
+          ok: false,
+          error: "신뢰도 보호를 위해 닉네임은 30일에 1회만 변경할 수 있습니다.",
         };
       }
 
@@ -215,6 +269,12 @@ export function UserSessionProvider({ children }: { children: ReactNode }) {
         }
         nextMasked = maskEmail(email);
         nextVerified = true;
+      }
+
+      if (isChangingNickname) {
+        const nowIso = new Date().toISOString();
+        recordNicknameChangedAt(user.userId, nowIso);
+        setNicknameChangedAt(nowIso);
       }
 
       persist({
@@ -250,7 +310,15 @@ export function UserSessionProvider({ children }: { children: ReactNode }) {
 
   return (
     <UserSessionContext.Provider
-      value={{ user, ready, refreshTrust, updateProfile, switchDemoPersona }}
+      value={{
+        user,
+        ready,
+        canChangeNickname: nicknameChangedAt === null,
+        nicknameChangedAt,
+        refreshTrust,
+        updateProfile,
+        switchDemoPersona,
+      }}
     >
       {children}
     </UserSessionContext.Provider>

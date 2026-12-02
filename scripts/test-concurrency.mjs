@@ -1048,3 +1048,68 @@ test("신뢰점수 영구 원장: 매너 평가 +1이 방 초기화 이후에도
   // 실효 신뢰점수 = 기본 41 + 가산점 2 = 43
   assert.equal(Math.min(100, 41 + (await repo.getUserTrustBonus("erica_jiwoo"))), 43);
 });
+
+test("중복 동승팟 참여 차단: 기존 동승팟 탈퇴 전 다른 방 생성·참여·번개매칭 모두 409 차단", async () => {
+  repo.resetForTesting(false);
+  const room1 = await repo.createRoom({
+    direction: "toCampus",
+    origin: "한대앞역 2번 출구",
+    destination: "셔틀콕",
+    departureTime: "09:10",
+    memo: "첫 번째 방",
+    maxCapacity: 3,
+    estimatedFare: 6000,
+    host: { userId: "host_dup_1", nickname: "방장1", trustScore: 44 },
+  });
+  const room2 = await repo.createRoom({
+    direction: "toCampus",
+    origin: "중앙역 1번 출구",
+    destination: "셔틀콕",
+    departureTime: "09:15",
+    memo: "두 번째 방",
+    maxCapacity: 3,
+    estimatedFare: 7500,
+    host: { userId: "host_dup_2", nickname: "방장2", trustScore: 42 },
+  });
+
+  // 지우가 room1에 참여한 상태에서 room2 참여, 새 방 생성, 번개 매칭 모두 ALREADY_IN_ACTIVE_ROOM (409) 차단
+  await repo.joinRoomAtomic(room1.id, { userId: "jiwoo_dup", nickname: "지우", trustScore: 41 });
+
+  await assert.rejects(
+    () => repo.joinRoomAtomic(room2.id, { userId: "jiwoo_dup", nickname: "지우", trustScore: 41 }),
+    (err) => err.code === "ALREADY_IN_ACTIVE_ROOM" && err.statusCode === 409
+  );
+  await assert.rejects(
+    () =>
+      repo.createRoom({
+        direction: "toStation",
+        origin: "셔틀콕",
+        destination: "한대앞역",
+        departureTime: "18:00",
+        memo: "중복 방 생성 시도",
+        maxCapacity: 4,
+        estimatedFare: 6000,
+        host: { userId: "jiwoo_dup", nickname: "지우", trustScore: 41 },
+      }),
+    (err) => err.code === "ALREADY_IN_ACTIVE_ROOM" && err.statusCode === 409
+  );
+  await assert.rejects(
+    () =>
+      repo.quickMatchAtomic({
+        direction: "toCampus",
+        userId: "jiwoo_dup",
+        nickname: "지우",
+        trustScore: 41,
+      }),
+    (err) => err.code === "ALREADY_IN_ACTIVE_ROOM" && err.statusCode === 409
+  );
+
+  // room1에서 탈퇴한 후에는 room2 참여가 정상 허용됨
+  await repo.leaveRoomAtomic(room1.id, "jiwoo_dup");
+  const joined2 = await repo.joinRoomAtomic(room2.id, {
+    userId: "jiwoo_dup",
+    nickname: "지우",
+    trustScore: 41,
+  });
+  assert.equal(joined2.room.id, room2.id);
+});

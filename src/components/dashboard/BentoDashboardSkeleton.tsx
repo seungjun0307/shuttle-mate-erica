@@ -70,6 +70,22 @@ export function BentoDashboardSkeleton() {
 
   const perPersonFare = Math.round(BASE_TAXI_FARE / splitCount);
   const savedPercent = Math.round(((splitCount - 1) / splitCount) * 100);
+  const activeMyRoom = rooms.find(
+    (r) =>
+      (r.status === "RECRUITING" || r.status === "MATCHED") &&
+      r.members.some((m) => m.userId === user.userId)
+  );
+
+  const handleOpenCreateModal = () => {
+    if (activeMyRoom) {
+      showToast(
+        `이미 참여 중인 동승팟(${activeMyRoom.origin} → ${activeMyRoom.destination})이 있습니다. 기존 동승팟에서 탈퇴한 후 이용해 주세요.`,
+        "warning"
+      );
+      return;
+    }
+    setCreateOpen(true);
+  };
 
   const handleDirectionChange = (nextDir: RouteDirection) => {
     setDirection(nextDir);
@@ -356,7 +372,7 @@ export function BentoDashboardSkeleton() {
                 title="현재 조건에 맞는 택시팟이 없어요"
                 description="지금 첫 번째 택시팟을 만들어 보세요. 1/N 동승으로 6,000원 택시비를 1,500원으로 줄일 수 있어요."
                 actionLabel="첫 택시팟 만들기"
-                onAction={() => setCreateOpen(true)}
+                onAction={handleOpenCreateModal}
               />
             )}
 
@@ -486,15 +502,30 @@ export function BentoDashboardSkeleton() {
 
       {/* Bottom Floating CTA */}
       <div className="pointer-events-none sticky bottom-5 z-20 mt-6 flex justify-center">
-        <button
-          type="button"
-          onClick={() => setCreateOpen(true)}
-          className="pointer-events-auto inline-flex items-center gap-2 rounded-full bg-ink-900 px-6 py-3.5 text-xs font-semibold text-white shadow-floating transition-all duration-200 hover:-translate-y-0.5 hover:bg-ink-700 active:scale-[0.97]"
-        >
-          <Plus className="h-4 w-4" strokeWidth={2.4} />
-          <span>내가 직접 택시팟 만들기</span>
-          <Sparkles className="h-3.5 w-3.5 text-sand-300" />
-        </button>
+        {activeMyRoom ? (
+          <button
+            type="button"
+            onClick={() => router.push(`/rooms/${activeMyRoom.id}`)}
+            className="pointer-events-auto inline-flex items-center gap-2 rounded-full bg-emerald-700 px-6 py-3.5 text-xs font-semibold text-white shadow-floating transition-all duration-200 hover:-translate-y-0.5 hover:bg-emerald-800 active:scale-[0.97]"
+          >
+            <CheckCircle2 className="h-4 w-4" strokeWidth={2.2} />
+            <span>
+              참여 중인 동승팟으로 이동 ({activeMyRoom.origin} →{" "}
+              {activeMyRoom.destination})
+            </span>
+            <ArrowRight className="h-3.5 w-3.5" />
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={handleOpenCreateModal}
+            className="pointer-events-auto inline-flex items-center gap-2 rounded-full bg-ink-900 px-6 py-3.5 text-xs font-semibold text-white shadow-floating transition-all duration-200 hover:-translate-y-0.5 hover:bg-ink-700 active:scale-[0.97]"
+          >
+            <Plus className="h-4 w-4" strokeWidth={2.4} />
+            <span>내가 직접 택시팟 만들기</span>
+            <Sparkles className="h-3.5 w-3.5 text-sand-300" />
+          </button>
+        )}
       </div>
 
       <CreateRoomModal

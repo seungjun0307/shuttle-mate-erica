@@ -16,8 +16,13 @@ interface ProfileModalProps {
 }
 
 export function ProfileModal({ open, onClose }: ProfileModalProps) {
-  const { user, updateProfile, switchDemoPersona, refreshTrust } =
-    useUserSession();
+  const {
+    user,
+    canChangeNickname,
+    updateProfile,
+    switchDemoPersona,
+    refreshTrust,
+  } = useUserSession();
   const { showToast } = useToast();
 
   const [nickname, setNickname] = useState(user.nickname);
@@ -142,12 +147,24 @@ export function ProfileModal({ open, onClose }: ProfileModalProps) {
           </div>
 
           <div>
-            <label
-              htmlFor="profile-nickname"
-              className="block text-xs font-semibold text-ink-700"
-            >
-              동승 표시 닉네임 (2~16자)
-            </label>
+            <div className="flex items-center justify-between">
+              <label
+                htmlFor="profile-nickname"
+                className="block text-xs font-semibold text-ink-700"
+              >
+                동승 표시 닉네임 (2~16자)
+              </label>
+              <span
+                className={cn(
+                  "rounded-full px-2 py-0.5 text-[10px] font-semibold",
+                  canChangeNickname
+                    ? "bg-emerald-50 text-emerald-700"
+                    : "bg-sand-100 text-ink-500"
+                )}
+              >
+                {canChangeNickname ? "변경 가능 (1회)" : "변경 완료 · 잠금"}
+              </span>
+            </div>
             <input
               id="profile-nickname"
               type="text"
@@ -155,9 +172,20 @@ export function ProfileModal({ open, onClose }: ProfileModalProps) {
               onChange={(e) => setNickname(e.target.value)}
               maxLength={16}
               required
-              className="mt-1.5 w-full rounded-xl border border-sand-300 bg-sand-50/70 px-3.5 py-2.5 text-xs font-medium text-ink-900 outline-none transition focus:border-ink-900 focus:bg-white"
+              disabled={!canChangeNickname}
+              className={cn(
+                "mt-1.5 w-full rounded-xl border border-sand-300 px-3.5 py-2.5 text-xs font-medium outline-none transition",
+                canChangeNickname
+                  ? "bg-sand-50/70 text-ink-900 focus:border-ink-900 focus:bg-white"
+                  : "cursor-not-allowed bg-sand-100 text-ink-400"
+              )}
               placeholder="예: 에리카컴공26"
             />
+            <p className="mt-1 text-[11px] text-ink-400">
+              {canChangeNickname
+                ? "신뢰도 보호를 위해 닉네임은 30일에 1회만 변경할 수 있습니다."
+                : "닉네임을 이미 변경하셨습니다. (30일 후 재변경 가능)"}
+            </p>
           </div>
 
           <div>

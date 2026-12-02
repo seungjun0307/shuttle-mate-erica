@@ -1403,7 +1403,44 @@ class MongoPrismaRoomRepository implements RoomRepository {
     return row ? mapPrismaRoom(row) : null;
   }
 
+  private async ensureNoActiveRoom(
+    userId: string,
+    excludeRoomId?: string
+  ): Promise<void> {
+    const prisma = getPrismaClient();
+    const filter = {
+      status: { $in: ["RECRUITING", "MATCHED"] },
+      "members.userId": userId,
+      ...(excludeRoomId && OBJECT_ID_PATTERN.test(excludeRoomId)
+        ? { _id: { $ne: { $oid: excludeRoomId } } }
+        : {}),
+    };
+    const raw = (await prisma.$runCommandRaw({
+      find: "rooms",
+      filter,
+      projection: { _id: 1, origin: 1, destination: 1 },
+      limit: 1,
+    })) as unknown as {
+      cursor?: {
+        firstBatch?: Array<{
+          _id?: unknown;
+          origin?: string;
+          destination?: string;
+        }>;
+      };
+    };
+    const active = raw.cursor?.firstBatch?.[0];
+    if (active) {
+      throw new RoomDomainError(
+        "ALREADY_IN_ACTIVE_ROOM",
+        `이미 다른 동승팟(${active.origin ?? "출발"} → ${active.destination ?? "도착"})에 참여 중입니다. 기존 동승팟에서 탈퇴한 후 이용해 주세요.`,
+        409
+      );
+    }
+  }
+
   async createRoom(input: CreateRoomInput): Promise<RoomDTO> {
+    await this.ensureNoActiveRoom(input.host.userId);
     const prisma = getPrismaClient();
     const now = new Date();
     const created = await prisma.room.create({
@@ -1445,6 +1482,8 @@ class MongoPrismaRoomRepository implements RoomRepository {
         404
       );
     }
+
+    await this.ensureNoActiveRoom(input.userId, roomId);
 
     const prisma = getPrismaClient();
     const nowIso = new Date().toISOString();
@@ -1741,6 +1780,7 @@ class MongoPrismaRoomRepository implements RoomRepository {
   }
 
   async quickMatchAtomic(input: QuickMatchInput): Promise<JoinRoomResult> {
+    await this.ensureNoActiveRoom(input.userId);
     const candidates = await this.listRooms({
       direction: input.direction,
       status: "RECRUITING",
@@ -2357,7 +2397,25 @@ export class LocalAtomicRoomRepository implements RoomRepository {
     return room ? cloneRoom(room) : null;
   }
 
+  private ensureNoActiveRoom(userId: string, excludeRoomId?: string): void {
+    const state = this.ensureSeeded();
+    for (const room of Array.from(state.rooms.values())) {
+      if (excludeRoomId && room.id === excludeRoomId) continue;
+      if (
+        (room.status === "RECRUITING" || room.status === "MATCHED") &&
+        room.members.some((m) => m.userId === userId)
+      ) {
+        throw new RoomDomainError(
+          "ALREADY_IN_ACTIVE_ROOM",
+          `이미 다른 동승팟(${room.origin} → ${room.destination})에 참여 중입니다. 기존 동승팟에서 탈퇴한 후 이용해 주세요.`,
+          409
+        );
+      }
+    }
+  }
+
   async createRoom(input: CreateRoomInput): Promise<RoomDTO> {
+    this.ensureNoActiveRoom(input.host.userId);
     const state = this.ensureSeeded();
     const now = new Date().toISOString();
     const id = `room-${crypto.randomBytes(6).toString("hex")}`;
@@ -2420,6 +2478,8 @@ export class LocalAtomicRoomRepository implements RoomRepository {
           409
         );
       }
+
+      this.ensureNoActiveRoom(input.userId, roomId);
 
       if (room.status !== "RECRUITING") {
         throw new RoomDomainError(
@@ -2581,6 +2641,7 @@ export class LocalAtomicRoomRepository implements RoomRepository {
   }
 
   async quickMatchAtomic(input: QuickMatchInput): Promise<JoinRoomResult> {
+    await this.ensureNoActiveRoom(input.userId);
     const candidates = await this.listRooms({
       direction: input.direction,
       status: "RECRUITING",
