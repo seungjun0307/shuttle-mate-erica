@@ -271,23 +271,23 @@ export function TimeWheelPicker({
 
       {/* 휠 영역 */}
       <div className="relative mt-2 overflow-hidden rounded-2xl bg-white">
-        {/* 선택선 하이라이트 */}
+        {/* 선택선 하이라이트 (z-0: 글자 뒤에 배치해 가시성 100% 확보) */}
         <div
           aria-hidden="true"
-          className="pointer-events-none absolute inset-x-2 top-1/2 z-10 -translate-y-1/2 rounded-xl bg-sand-100/90 ring-1 ring-sand-200"
+          className="pointer-events-none absolute inset-x-2 top-1/2 z-0 -translate-y-1/2 rounded-xl bg-sand-100 ring-1 ring-sand-200/90"
           style={{ height: ITEM_HEIGHT }}
         />
         {/* 상·하단 페이드 */}
         <div
           aria-hidden="true"
-          className="pointer-events-none absolute inset-x-0 top-0 z-20 h-16 bg-gradient-to-b from-white via-white/80 to-transparent"
+          className="pointer-events-none absolute inset-x-0 top-0 z-20 h-14 bg-gradient-to-b from-white via-white/80 to-transparent"
         />
         <div
           aria-hidden="true"
-          className="pointer-events-none absolute inset-x-0 bottom-0 z-20 h-16 bg-gradient-to-t from-white via-white/80 to-transparent"
+          className="pointer-events-none absolute inset-x-0 bottom-0 z-20 h-14 bg-gradient-to-t from-white via-white/80 to-transparent"
         />
 
-        <div className="relative z-0 grid grid-cols-[1fr_1fr_1fr] items-stretch px-2">
+        <div className="relative z-10 grid grid-cols-[1fr_1fr_1fr] items-stretch px-2">
           <WheelColumn
             items={MERIDIEM_ITEMS}
             selectedIndex={meridiem}
