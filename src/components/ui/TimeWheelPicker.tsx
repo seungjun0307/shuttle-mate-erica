@@ -16,16 +16,20 @@ const WHEEL_HEIGHT = ITEM_HEIGHT * VISIBLE_ROWS;
 const PADDING = ITEM_HEIGHT * Math.floor(VISIBLE_ROWS / 2);
 const MINUTE_STEP = 5;
 
+const REPEAT_BLOCKS = 5;
+const CENTER_BLOCK = 2;
+
 interface WheelColumnProps {
   items: readonly string[];
   selectedIndex: number;
   ariaLabel: string;
+  loop?: boolean;
   onSelect: (index: number) => void;
   className?: string;
 }
 
 /**
- * iOS 스타일 스크롤 스냅 휠 컬럼
+ * iOS 스타일 스크롤 스냅 휠 컬럼 (loop=true 시 위아래 무한 순환)
  * - 터치: 네이티브 스크롤 + scroll-snap
  * - 마우스: 휠 스크롤 / 드래그 / 항목 클릭
  * - 키보드: ↑ ↓ 키
@@ -34,6 +38,7 @@ function WheelColumn({
   items,
   selectedIndex,
   ariaLabel,
+  loop = false,
   onSelect,
   className,
 }: WheelColumnProps) {
@@ -43,10 +48,16 @@ function WheelColumn({
   const dragRef = useRef<{ startY: number; startTop: number } | null>(null);
   const mountedRef = useRef(false);
 
-  const scrollToIndex = useCallback((index: number, smooth: boolean) => {
+  const len = items.length;
+  const renderedItems = loop
+    ? Array.from({ length: len * REPEAT_BLOCKS }, (_, i) => items[i % len]!)
+    : items;
+  const centerRawIndex = loop ? CENTER_BLOCK * len + selectedIndex : selectedIndex;
+
+  const scrollToRawIndex = useCallback((rawIndex: number, smooth: boolean) => {
     const el = ref.current;
     if (!el) return;
-    const top = index * ITEM_HEIGHT;
+    const top = rawIndex * ITEM_HEIGHT;
     if (Math.abs(el.scrollTop - top) < 1) return;
     programmaticRef.current = true;
     el.scrollTo({ top, behavior: smooth ? "smooth" : "auto" });
@@ -58,11 +69,11 @@ function WheelColumn({
     );
   }, []);
 
-  // 외부 값 변경(빠른 선택 칩 등)이나 최초 마운트 시 위치 동기화
+  // 외부 값 변경(빠른 선택 칩 등)이나 최초 마운트 시 중앙 블록 위치 동기화
   useEffect(() => {
-    scrollToIndex(selectedIndex, mountedRef.current);
+    scrollToRawIndex(centerRawIndex, mountedRef.current);
     mountedRef.current = true;
-  }, [selectedIndex, scrollToIndex]);
+  }, [centerRawIndex, scrollToRawIndex]);
 
   useEffect(() => {
     return () => {
@@ -70,31 +81,54 @@ function WheelColumn({
     };
   }, []);
 
+  const commitRawIndex = useCallback(
+    (rawIdx: number) => {
+      const clampedRaw = Math.min(
+        renderedItems.length - 1,
+        Math.max(0, rawIdx)
+      );
+      const logicalIdx = loop
+        ? ((clampedRaw % len) + len) % len
+        : clampedRaw;
+
+      if (loop && Math.floor(clampedRaw / len) !== CENTER_BLOCK) {
+        // 다른 반복 블록에 멈췄다면 중앙 블록의 동일 위치로 티 안 나게 순간 재정렬
+        scrollToRawIndex(CENTER_BLOCK * len + logicalIdx, false);
+      } else {
+        scrollToRawIndex(clampedRaw, true);
+      }
+
+      if (logicalIdx !== selectedIndex) {
+        onSelect(logicalIdx);
+      }
+    },
+    [len, loop, onSelect, renderedItems.length, scrollToRawIndex, selectedIndex]
+  );
+
   const handleScroll = () => {
     if (programmaticRef.current) return;
     const el = ref.current;
     if (!el) return;
     if (settleTimerRef.current) window.clearTimeout(settleTimerRef.current);
     settleTimerRef.current = window.setTimeout(() => {
-      const idx = Math.min(
-        items.length - 1,
-        Math.max(0, Math.round(el.scrollTop / ITEM_HEIGHT))
-      );
-      if (idx !== selectedIndex) {
-        onSelect(idx);
-      } else {
-        scrollToIndex(idx, true);
-      }
+      const rawIdx = Math.round(el.scrollTop / ITEM_HEIGHT);
+      commitRawIndex(rawIdx);
     }, 110);
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (e.key === "ArrowDown") {
       e.preventDefault();
-      onSelect(Math.min(items.length - 1, selectedIndex + 1));
+      const next = loop
+        ? (selectedIndex + 1) % len
+        : Math.min(len - 1, selectedIndex + 1);
+      onSelect(next);
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
-      onSelect(Math.max(0, selectedIndex - 1));
+      const prev = loop
+        ? (selectedIndex - 1 + len) % len
+        : Math.max(0, selectedIndex - 1);
+      onSelect(prev);
     }
   };
 
@@ -122,12 +156,8 @@ function WheelColumn({
     if (el.hasPointerCapture(e.pointerId)) {
       el.releasePointerCapture(e.pointerId);
     }
-    const idx = Math.min(
-      items.length - 1,
-      Math.max(0, Math.round(el.scrollTop / ITEM_HEIGHT))
-    );
-    onSelect(idx);
-    scrollToIndex(idx, true);
+    const rawIdx = Math.round(el.scrollTop / ITEM_HEIGHT);
+    commitRawIndex(rawIdx);
   };
 
   return (
@@ -154,20 +184,25 @@ function WheelColumn({
         touchAction: "pan-y",
       }}
     >
-      {items.map((label, idx) => {
-        const distance = Math.abs(idx - selectedIndex);
+      {renderedItems.map((label, rawIdx) => {
+        const isSelected = rawIdx === centerRawIndex;
+        const distance = Math.abs(rawIdx - centerRawIndex);
         return (
           <div
-            key={`${label}-${idx}`}
+            key={`${label}-${rawIdx}`}
             role="option"
-            aria-selected={idx === selectedIndex}
+            aria-selected={isSelected}
             onClick={() => {
-              onSelect(idx);
-              scrollToIndex(idx, true);
+              const logicalIdx = loop ? rawIdx % len : rawIdx;
+              onSelect(logicalIdx);
+              scrollToRawIndex(
+                loop ? CENTER_BLOCK * len + logicalIdx : rawIdx,
+                true
+              );
             }}
             className={cn(
               "tnum flex snap-center select-none items-center justify-center transition-all duration-150",
-              idx === selectedIndex
+              isSelected
                 ? "text-lg font-bold text-ink-900"
                 : distance === 1
                   ? "text-sm font-medium text-ink-400"
@@ -300,12 +335,14 @@ export function TimeWheelPicker({
             items={HOUR_ITEMS}
             selectedIndex={hour12 - 1}
             ariaLabel="시 선택"
+            loop
             onSelect={(idx) => onChange(buildTime(meridiem, idx + 1, minuteIdx))}
           />
           <WheelColumn
             items={MINUTE_ITEMS}
             selectedIndex={minuteIdx}
             ariaLabel="분 선택"
+            loop
             onSelect={(idx) => onChange(buildTime(meridiem, hour12, idx))}
           />
         </div>
