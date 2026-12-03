@@ -20,6 +20,11 @@ import { ERICA_LANDMARKS } from "@/lib/mobility";
 import type { RoomDTO, RoomDirection } from "@/lib/rooms/types";
 import { getKstClock } from "@/lib/shuttle";
 import { cn } from "@/lib/cn";
+import {
+  isDepartureTooFarInPast,
+  isTomorrowInKst,
+  resolveScheduledDepartureAt,
+} from "@/lib/rooms/time";
 
 interface CreateRoomModalProps {
   open: boolean;
@@ -118,10 +123,26 @@ export function CreateRoomModal({
 
   const perPersonFare = Math.round(estimatedFare / maxCapacity);
   const preDepositPerPerson = Math.round((estimatedFare * 1.2) / maxCapacity);
+  const scheduledDate = resolveScheduledDepartureAt(departureTime);
+  const isPastDeparture = isDepartureTooFarInPast(scheduledDate);
+  const isTomorrowDeparture = !isPastDeparture && isTomorrowInKst(scheduledDate);
+  const isSameOriginDest =
+    origin.trim().length > 0 &&
+    origin.trim().toLowerCase() === destination.trim().toLowerCase();
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (submitting) return;
+    if (isSameOriginDest) {
+      setFormError("출발지와 도착지는 서로 다르게 입력해 주세요.");
+      return;
+    }
+    if (isPastDeparture) {
+      setFormError(
+        "이미 지난 출발 시각으로는 방을 만들 수 없습니다. 현재 시각 이후로 선택해 주세요."
+      );
+      return;
+    }
     setFormError(null);
     setSubmitting(true);
 
@@ -338,6 +359,17 @@ export function CreateRoomModal({
               onChange={setDepartureTime}
               nowHHMM={nowKst}
             />
+            {isPastDeparture && (
+              <p className="mt-1.5 text-[11px] font-medium text-accent-amber">
+                선택하신 시각은 이미 지났습니다. 현재 시각({nowKst}) 이후로 맞춰
+                주세요.
+              </p>
+            )}
+            {isTomorrowDeparture && (
+              <p className="mt-1.5 text-[11px] font-medium text-accent-blue">
+                자정 이후 시각이므로 내일(익일) 출발로 자동 예약됩니다.
+              </p>
+            )}
           </div>
 
           {/* 모집 정원 (2~4인) */}

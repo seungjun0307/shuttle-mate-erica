@@ -1257,3 +1257,116 @@ test("Phase 1 단계별 자동만료(Lazy Auto-Expire) & reset_demo 부활 차�
     (err) => err.code === "ALREADY_IN_ACTIVE_ROOM" && err.statusCode === 409
   );
 });
+
+test("Phase 2 입력·시간·마스킹: 동일 출도착 차단, 자정 넘김 해석, 전화번호 자동 마스킹", () => {
+  const { resolveScheduledDepartureAt, isDepartureTooFarInPast } = require(path.join(
+    outDir,
+    "lib",
+    "rooms",
+    "time.js"
+  ));
+
+  // 출발지 === 도착지 차단
+  assert.throws(() =>
+    validation.createRoomSchema.parse({
+      direction: "toCampus",
+      origin: "셔틀콕",
+      destination: "셔틀콕",
+      departureTime: "10:00",
+      maxCapacity: 4,
+      estimatedFare: 6000,
+      host: { userId: "u1", nickname: "테스터" },
+    })
+  );
+
+  // 자정 넘김(23:50 KST = 14:50 UTC)에 00:10 선택 → 익일 00:10 KST (20분 뒤)
+  const lateNightRef = new Date("2026-12-03T14:50:00Z"); // 23:50 KST
+  const rollover = resolveScheduledDepartureAt("00:10", lateNightRef);
+  assert.equal(Math.round((rollover.getTime() - lateNightRef.getTime()) / 60_000), 20);
+  assert.equal(isDepartureTooFarInPast(rollover, lateNightRef), false);
+
+  // 과거 시각(낮 14:00 KST에 11:00 선택) → 과거로 판별
+  const dayRef = new Date("2026-12-03T05:00:00Z"); // 14:00 KST
+  const past = resolveScheduledDepartureAt("11:00", dayRef);
+  assert.equal(isDepartureTooFarInPast(past, dayRef), true);
+
+  // 채팅 전화번호 자동 마스킹
+  const parsedMsg = validation.createMessageSchema.parse({
+    userId: "u1",
+    nickname: "테스터",
+    content: "제 번호 010-1234-5678로 연락주세요",
+  });
+  assert.equal(parsedMsg.content.includes("010-****-5678"), true);
+});
+
+test("Phase 2 이상요금 확인(PENDING_ACK)·이의제기·쿠폰0원·방수정·이용내역·원장보호", async () => {
+  repo.resetForTesting(false);
+  const room = await repo.createRoom({
+    direction: "toCampus",
+    origin: "한대앞역 2번 출구",
+    destination: "셔틀콕",
+    departureTime: "12:30",
+    memo: "Phase2 정산 테스트",
+    maxCapacity: 2,
+    estimatedFare: 6000,
+    host: { userId: "host_p2", nickname: "방장P2", trustScore: 44 },
+  });
+  await repo.joinRoomAtomic(room.id, { userId: "pax_p2", nickname: "동승P2", trustScore: 40 });
+
+  // 결제 전 IDLE에서 예상 요금 수정 + 고정 공지 등록 가능
+  const patched = await repo.updateRoomPatchAtomic(room.id, {
+    userId: "host_p2",
+    estimatedFare: 8000,
+    pinnedNotice: "2번 출구 엘리베이터 앞 집합",
+  });
+  assert.equal(patched.room.estimatedFare, 8000);
+  assert.equal(patched.room.pinnedNotice, "2번 출구 엘리베이터 앞 집합");
+
+  await repo.processSettlementActionAtomic(room.id, {
+    action: "demo_complete_all_deposits",
+    userId: "host_p2",
+  });
+
+  // 200% 초과 할증 시 사유 첨부 → PENDING_ACK 확인 대기로 전환
+  const pending = await repo.processSettlementActionAtomic(room.id, {
+    action: "submit_ocr_receipt",
+    userId: "host_p2",
+    actualFare: 17000,
+    ocrScenarioLabel: "심야 시외할증 영수증",
+    fareAdjustmentReason: "폭우 우회 및 시외 할증",
+  });
+  assert.equal(pending.settlement.stage, "PENDING_ACK");
+  assert.equal(pending.status, "MATCHED");
+
+  // 동승자가 이의 제기 → 다시 HOST_ESCROW_READY로 안전 보류
+  const disputed = await repo.processSettlementActionAtomic(room.id, {
+    action: "raise_settlement_dispute",
+    userId: "pax_p2",
+    reason: "영수증 금액 재확인 요청",
+  });
+  assert.equal(disputed.settlement.stage, "HOST_ESCROW_READY");
+
+  // 쿠폰 0원 결제 재제출 → PENDING_ACK → 동승자 확인(confirm_settlement_ack)으로 COMPLETED 확정
+  const couponPending = await repo.processSettlementActionAtomic(room.id, {
+    action: "submit_ocr_receipt",
+    userId: "host_p2",
+    actualFare: 0,
+    ocrScenarioLabel: "쿠폰 0원 할인 영수증",
+    fareAdjustmentReason: "카카오 T 쿠폰 전액 할인",
+  });
+  assert.equal(couponPending.settlement.stage, "PENDING_ACK");
+
+  const finalized = await repo.processSettlementActionAtomic(room.id, {
+    action: "confirm_settlement_ack",
+    userId: "pax_p2",
+  });
+  assert.equal(finalized.status, "COMPLETED");
+  assert.equal(finalized.settlement.stage, "SETTLED");
+  assert.equal(finalized.settlement.actualFare, 0);
+  assert.ok(finalized.archiveExpiresAt);
+
+  // 이용 내역(HISTORY) 조회 시 완료 방 노출
+  const history = await repo.listRooms({ status: "HISTORY", memberId: "pax_p2" });
+  assert.equal(history.length, 1);
+  assert.equal(history[0].id, room.id);
+});

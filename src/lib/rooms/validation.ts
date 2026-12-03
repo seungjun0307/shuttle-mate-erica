@@ -15,6 +15,17 @@ export function sanitizePlainText(raw: string): string {
     .trim();
 }
 
+/**
+ * 채팅 메시지 내 휴대전화·계좌번호 패턴을 자동 마스킹해 개인정보 유출을 방지합니다.
+ */
+export function maskSensitiveMessageText(text: string): string {
+  return text
+    .replace(/(01[016789])[-\s.]?(\d{3,4})[-\s.]?(\d{4})/g, "$1-****-$3")
+    .replace(/(\d{3,6})[-\s]?(\d{2,6})[-\s]?(\d{4,7})/g, (match, p1, _p2, p3) =>
+      match.replace(/\D/g, "").length >= 10 ? `${p1}-****-${p3}` : match
+    );
+}
+
 const safeText = (min: number, max: number, fieldLabel: string) =>
   z
     .string()
@@ -57,9 +68,10 @@ export const listRoomsQuerySchema = z
   .object({
     direction: roomDirectionSchema.optional(),
     status: z
-      .enum(["RECRUITING", "MATCHED", "COMPLETED", "CANCELLED", "ALL"])
+      .enum(["RECRUITING", "MATCHED", "COMPLETED", "CANCELLED", "ALL", "HISTORY"])
       .optional()
       .default("RECRUITING"),
+    memberId: userIdSchema.optional(),
   })
   .strict();
 
@@ -103,7 +115,16 @@ export const createRoomSchema = z
       })
       .strict(),
   })
-  .strict();
+  .strict()
+  .refine(
+    (data) =>
+      sanitizePlainText(data.origin).toLowerCase() !==
+      sanitizePlainText(data.destination).toLowerCase(),
+    {
+      message: "출발지와 도착지는 서로 다르게 입력해 주세요.",
+      path: ["destination"],
+    }
+  );
 
 export const joinRoomSchema = z
   .object({
@@ -132,7 +153,7 @@ export const createMessageSchema = z
   .object({
     userId: userIdSchema,
     nickname: nicknameSchema,
-    content: safeText(1, 120, "메모 메시지"),
+    content: safeText(1, 120, "메모 메시지").transform(maskSensitiveMessageText),
   })
   .strict();
 
@@ -142,6 +163,39 @@ export const updateTaxiPlateSchema = z
     taxiPlate: safeText(4, 16, "택시 번호판"),
   })
   .strict();
+
+export const updateRoomPatchSchema = z
+  .object({
+    userId: userIdSchema,
+    taxiPlate: safeText(4, 16, "택시 번호판").optional(),
+    origin: safeText(2, 40, "출발지").optional(),
+    destination: safeText(2, 40, "도착지").optional(),
+    departureTime: z
+      .string()
+      .trim()
+      .regex(TIME_PATTERN, "출발 시각은 HH:MM 형식이어야 합니다.")
+      .optional(),
+    estimatedFare: z
+      .number()
+      .int()
+      .min(3000, "예상 요금은 최소 3,000원 이상이어야 합니다.")
+      .max(50000, "예상 요금은 최대 50,000원 이하로 입력해 주세요.")
+      .optional(),
+    pinnedNotice: z
+      .union([safeText(1, 80, "고정 공지"), z.literal(""), z.null()])
+      .optional(),
+  })
+  .strict()
+  .refine(
+    (d) =>
+      d.taxiPlate !== undefined ||
+      d.origin !== undefined ||
+      d.destination !== undefined ||
+      d.departureTime !== undefined ||
+      d.estimatedFare !== undefined ||
+      d.pinnedNotice !== undefined,
+    { message: "수정할 항목이 최소 1개 이상 필요합니다." }
+  );
 
 export const settlementModeSchema = z.enum([
   "HOST_CARD_ESCROW",
@@ -213,11 +267,25 @@ export const settlementActionSchema = z.discriminatedUnion("action", [
       actualFare: z
         .number()
         .int("실결제 요금은 정수여야 합니다.")
-        .min(1000, "실결제 요금은 최소 1,000원 이상이어야 합니다.")
+        .min(0, "실결제 요금은 0원 이상이어야 합니다.")
         .max(100000, "실결제 요금은 최대 100,000원 이하로 입력해 주세요."),
       ocrScenarioLabel: safeText(2, 60, "영수증 인식 설명")
         .optional()
         .default("영수증 OCR 자동 인식"),
+      fareAdjustmentReason: safeText(2, 80, "요금 조정 사유").optional(),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal("confirm_settlement_ack"),
+      userId: userIdSchema,
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal("raise_settlement_dispute"),
+      userId: userIdSchema,
+      reason: safeText(2, 80, "이의 제기 사유"),
     })
     .strict(),
   z
@@ -253,6 +321,7 @@ export type LeaveRoomInput = z.infer<typeof leaveRoomSchema>;
 export type QuickMatchInput = z.infer<typeof quickMatchSchema>;
 export type CreateMessageInput = z.infer<typeof createMessageSchema>;
 export type UpdateTaxiPlateInput = z.infer<typeof updateTaxiPlateSchema>;
+export type UpdateRoomPatchInput = z.infer<typeof updateRoomPatchSchema>;
 export type CreateReviewInput = z.infer<typeof createReviewSchema>;
 export type SettlementActionInput = z.infer<typeof settlementActionSchema>;
 export type ListRoomsQuery = z.infer<typeof listRoomsQuerySchema>;

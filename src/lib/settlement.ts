@@ -16,6 +16,7 @@ export type SettlementStage =
   | "DEPOSIT_COLLECTING"
   | "HOST_ESCROW_READY"
   | "VIRTUAL_CARD_ISSUED"
+  | "PENDING_ACK"
   | "SETTLED";
 
 export type DepositStatus = "HELD" | "REFUNDED" | "SETTLED";
@@ -52,6 +53,11 @@ export interface RoomSettlementDTO {
   extraChargePerPerson: number;
   ocrScenarioLabel: string | null;
   lastEventNotice: string | null;
+  fareAdjustmentReason?: string | null;
+  ackUserIds?: string[];
+  disputedBy?: string | null;
+  disputeReason?: string | null;
+  pendingAckExpiresAt?: string | null;
   depositDeadlineAt?: string | null;
   virtualCardExpiresAt?: string | null;
   settlementDeadlineAt?: string | null;
@@ -101,7 +107,11 @@ export interface ReceiptOcrPreset {
 }
 
 export const DEPOSIT_BUFFER_RATIO = 1.2;
-export const MAX_ABNORMAL_FARE_RATIO = 2.0; // 예상 요금 200% 초과 영수증 이상 탐지 차단
+export const MAX_ABNORMAL_FARE_RATIO = 2.0; // 사유 미첨부 시 예상 요금 200% 초과 차단
+export const MAX_EXPLAINED_FARE_RATIO = 3.0; // 할증 사유 + 동승자 확인 시 최대 300%까지 허용
+export const NORMAL_FARE_MIN_RATIO = 0.5; // 예상 요금 50% 미만(대폭 할인/쿠폰) 시 확인 단계
+export const NORMAL_FARE_MAX_RATIO = 1.5; // 예상 요금 150% 초과(할증/우회) 시 확인 단계
+export const PENDING_ACK_WINDOW_MS = 15 * 60 * 1000; // 이상 요금 동승자 이의제기 윈도우 15분
 export const MAX_RECEIPT_FILE_BYTES = 5 * 1024 * 1024; // 5MB
 export const ALLOWED_RECEIPT_MIME_TYPES = [
   "image/jpeg",

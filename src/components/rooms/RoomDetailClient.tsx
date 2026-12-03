@@ -98,6 +98,8 @@ export function RoomDetailClient({ roomId }: RoomDetailClientProps) {
   const [plateInput, setPlateInput] = useState("");
   const [savingPlate, setSavingPlate] = useState(false);
   const [lifecycleBusy, setLifecycleBusy] = useState<string | null>(null);
+  const [noticeInput, setNoticeInput] = useState("");
+  const [savingNotice, setSavingNotice] = useState(false);
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -250,24 +252,44 @@ export function RoomDetailClient({ roomId }: RoomDetailClientProps) {
 
     try {
       for (const candidate of candidates) {
-        const response = await fetch(
-          `/api/rooms/${encodeURIComponent(room.id)}/join`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              userId: candidate.userId,
-              nickname: candidate.nickname,
-              trustScore: candidate.trustScore,
-            }),
-          }
+        const tryJoinCandidate = async (
+          userId: string,
+          nickname: string,
+          trustScore: number
+        ) => {
+          const response = await fetch(
+            `/api/rooms/${encodeURIComponent(room.id)}/join`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ userId, nickname, trustScore }),
+            }
+          );
+          const payload = (await response.json().catch(() => null)) as {
+            ok?: boolean;
+            code?: string;
+            room?: RoomDTO;
+            message?: string;
+          } | null;
+          return { response, payload };
+        };
+
+        let { response, payload } = await tryJoinCandidate(
+          candidate.userId,
+          candidate.nickname,
+          candidate.trustScore
         );
 
-        const payload = (await response.json().catch(() => null)) as {
-          ok?: boolean;
-          room?: RoomDTO;
-          message?: string;
-        } | null;
+        // 고정 시연 계정이 다른 방에 참여 중(409)이면 방 전용 가상 학우로 자동 폴백해 시연이 막히지 않도록 함
+        if (!response.ok && payload?.code === "ALREADY_IN_ACTIVE_ROOM") {
+          const fallbackId = `sim_${candidate.userId.replace("erica_", "")}_${room.id.slice(-4)}`;
+          const fallbackNick = `${candidate.nickname.split("(")[0]}·시연`;
+          ({ response, payload } = await tryJoinCandidate(
+            fallbackId,
+            fallbackNick,
+            candidate.trustScore
+          ));
+        }
 
         if (!response.ok || !payload?.ok || !payload.room) {
           showToast(
@@ -418,6 +440,14 @@ export function RoomDetailClient({ roomId }: RoomDetailClientProps) {
         "success"
       );
       window.location.href = KAKAO_T_URL_SCHEME;
+      window.setTimeout(() => {
+        if (document.visibilityState === "visible") {
+          showToast(
+            "카카오 T 앱이 열리지 않았다면 아래 [카카오맵 길찾기] 또는 복사된 목적지를 이용해 주세요.",
+            "warning"
+          );
+        }
+      }, 1500);
       return;
     }
 
@@ -525,6 +555,46 @@ export function RoomDetailClient({ roomId }: RoomDetailClientProps) {
       showToast("차량번호 저장 중 오류가 발생했습니다.", "warning");
     } finally {
       setSavingPlate(false);
+    }
+  };
+
+  const handleSaveNotice = async (e: FormEvent) => {
+    e.preventDefault();
+    if (savingNotice) return;
+    setSavingNotice(true);
+    try {
+      const response = await fetch(
+        `/api/rooms/${encodeURIComponent(room.id)}`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            userId: user.userId,
+            pinnedNotice: noticeInput.trim(),
+          }),
+        }
+      );
+      const payload = (await response.json().catch(() => null)) as {
+        ok?: boolean;
+        room?: RoomDTO;
+        message?: string;
+      } | null;
+      if (!response.ok || !payload?.ok || !payload.room) {
+        showToast(payload?.message ?? "공지 저장에 실패했습니다.", "warning");
+        return;
+      }
+      setRoom(payload.room);
+      setNoticeInput("");
+      showToast(
+        payload.room.pinnedNotice
+          ? "고정 공지를 등록했습니다."
+          : "고정 공지를 해제했습니다.",
+        "success"
+      );
+    } catch {
+      showToast("공지 저장 중 네트워크 오류가 발생했습니다.", "warning");
+    } finally {
+      setSavingNotice(false);
     }
   };
 
@@ -1087,13 +1157,51 @@ export function RoomDetailClient({ roomId }: RoomDetailClientProps) {
                   <span>간단 메모 · 인상착의 공유</span>
                 </h3>
                 <p className="mt-0.5 text-[11px] text-ink-500">
-                  개인 연락처 노출 없이 탑승 위치와 인상착의만 안전하게 공유하세요.
+                  휴대전화·계좌번호 패턴은 자동 마스킹되며 위치·인상착의만 공유합니다.
                 </p>
               </div>
               <span className="tnum text-[11px] text-ink-400">
                 {room.messages.length}건
               </span>
             </div>
+
+            {/* 방장 고정 공지 배너 */}
+            {room.pinnedNotice && (
+              <div className="mb-3 flex items-center justify-between gap-2 rounded-2xl border border-accent-blue/30 bg-accent-blue/5 px-3.5 py-2.5 text-xs text-ink-900">
+                <div className="min-w-0">
+                  <span className="mr-1.5 rounded-md bg-accent-blue px-1.5 py-0.5 text-[10px] font-bold text-white">
+                    방장 공지
+                  </span>
+                  <span className="font-medium">{room.pinnedNotice}</span>
+                </div>
+              </div>
+            )}
+
+            {isHost && !isCancelled && !isCompleted && (
+              <form onSubmit={handleSaveNotice} className="mb-3 flex gap-1.5">
+                <input
+                  type="text"
+                  maxLength={80}
+                  value={noticeInput}
+                  onChange={(e) => setNoticeInput(e.target.value)}
+                  placeholder="상단 고정 공지 입력 (예: 2번 출구 앞 올리브영으로 집합!)"
+                  className="min-w-0 flex-1 rounded-xl border border-sand-200 bg-sand-50/80 px-3 py-1.5 text-[11px] text-ink-900 outline-none focus:border-ink-900 focus:bg-white"
+                />
+                <button
+                  type="submit"
+                  disabled={savingNotice}
+                  className="shrink-0 rounded-xl border border-sand-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-ink-700 transition hover:bg-sand-100 disabled:opacity-50"
+                >
+                  {savingNotice
+                    ? "저장"
+                    : noticeInput.trim()
+                      ? "공지 고정"
+                      : room.pinnedNotice
+                        ? "공지 해제"
+                        : "공지 고정"}
+                </button>
+              </form>
+            )}
 
             {/* 메시지 리스트 */}
             <div className="h-64 space-y-2.5 overflow-y-auto rounded-2xl border border-sand-200/80 bg-sand-50/70 p-4">

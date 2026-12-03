@@ -4,6 +4,8 @@ export const HOST_UNRESPONSIVE_GRACE_MS = 15 * 60 * 1000; // 출발 + 15분 후 
 export const VIRTUAL_CARD_TTL_MS = 30 * 60 * 1000; // 1회용 가상카드 유효시간 30분
 export const SETTLEMENT_DEADLINE_MS = 24 * 60 * 60 * 1000; // 영수증 제출 최종 보호기한 24시간
 export const LEGACY_ROOM_TTL_MS = 24 * 60 * 60 * 1000; // 만료시각 미지정 일반 방 최대 수명 24시간
+export const ARCHIVE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 완료·해산 방 7일 보관 후 MongoDB TTL 자동 정리
+export const PAST_DEPARTURE_GRACE_MS = 5 * 60 * 1000; // 5분 이상 과거 출발 시각 방 생성 차단
 
 const KST_OFFSET_MS = 9 * 60 * 60 * 1000;
 const HALF_DAY_MS = 12 * 60 * 60 * 1000;
@@ -50,6 +52,20 @@ export function computeRecruitExpiresAt(
 
 function getKstDateKey(date: Date): string {
   return new Date(date.getTime() + KST_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+/**
+ * 선택한 출발 시각이 이미 5분 이상 지난 과거인지 검사합니다.
+ * (자정 넘김으로 해석된 익일 새벽 시각은 미래로 판별됩니다.)
+ */
+export function isDepartureTooFarInPast(
+  scheduledDepartureAt: Date,
+  referenceDate = new Date()
+): boolean {
+  return (
+    scheduledDepartureAt.getTime() <
+    referenceDate.getTime() - PAST_DEPARTURE_GRACE_MS
+  );
 }
 
 /**

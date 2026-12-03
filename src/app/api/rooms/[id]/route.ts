@@ -4,7 +4,7 @@ import { getRoomRepository } from "@/lib/rooms/repository";
 import { RoomDomainError } from "@/lib/rooms/types";
 import {
   roomIdSchema,
-  updateTaxiPlateSchema,
+  updateRoomPatchSchema,
 } from "@/lib/rooms/validation";
 
 export const dynamic = "force-dynamic";
@@ -44,10 +44,10 @@ export async function PATCH(request: Request, { params }: RouteParams) {
     enforceRateLimit(request, { bucket: "rooms-patch", limit: 40, windowMs: 60_000 });
     const roomId = roomIdSchema.parse(params.id);
     const body = await parseJsonBody(request);
-    const input = updateTaxiPlateSchema.parse(body);
+    const input = updateRoomPatchSchema.parse(body);
 
     const repo = getRoomRepository();
-    const result = await repo.updateTaxiPlateAtomic(roomId, input);
+    const result = await repo.updateRoomPatchAtomic(roomId, input);
 
     return jsonSuccess({
       ok: true,

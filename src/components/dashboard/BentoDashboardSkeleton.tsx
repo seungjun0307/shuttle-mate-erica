@@ -6,6 +6,7 @@ import {
   ArrowRight,
   CheckCircle2,
   Crown,
+  History,
   Loader2,
   Plus,
   Radio,
@@ -53,6 +54,9 @@ export function BentoDashboardSkeleton() {
     useState<(typeof SPLIT_OPTIONS)[number]>(4);
   const [createOpen, setCreateOpen] = useState(false);
   const [quickMatching, setQuickMatching] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyRooms, setHistoryRooms] = useState<RoomDTO[]>([]);
 
   const { mounted, snapshot, error: shuttleError, retry: retryShuttle } =
     useShuttleCountdown({
@@ -163,6 +167,31 @@ export function BentoDashboardSkeleton() {
   const handleManualRefresh = async () => {
     await refreshRooms();
     showToast("실시간 동승 팟 목록을 갱신했습니다.", "success");
+  };
+
+  const handleToggleHistory = async () => {
+    const nextOpen = !historyOpen;
+    setHistoryOpen(nextOpen);
+    if (!nextOpen) return;
+
+    setHistoryLoading(true);
+    try {
+      const response = await fetch(
+        `/api/rooms?status=HISTORY&memberId=${encodeURIComponent(user.userId)}`,
+        { cache: "no-store" }
+      );
+      const payload = (await response.json().catch(() => null)) as {
+        ok?: boolean;
+        rooms?: RoomDTO[];
+      } | null;
+      if (response.ok && payload?.ok && Array.isArray(payload.rooms)) {
+        setHistoryRooms(payload.rooms);
+      }
+    } catch {
+      showToast("최근 이용 내역을 불러오지 못했습니다.", "warning");
+    } finally {
+      setHistoryLoading(false);
+    }
   };
 
   return (
@@ -337,6 +366,20 @@ export function BentoDashboardSkeleton() {
 
                 <button
                   type="button"
+                  onClick={() => void handleToggleHistory()}
+                  className={cn(
+                    "inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border px-3 py-1.5 text-xs font-medium transition active:scale-[0.98]",
+                    historyOpen
+                      ? "border-ink-900 bg-ink-900 text-white"
+                      : "border-sand-200 bg-white text-ink-700 hover:border-sand-300 hover:bg-sand-50"
+                  )}
+                >
+                  <History className="h-3.5 w-3.5" />
+                  <span>내 최근 이용 내역</span>
+                </button>
+
+                <button
+                  type="button"
                   onClick={handleManualRefresh}
                   disabled={roomsRefreshing}
                   className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-sand-200 bg-white px-3 py-1.5 text-xs font-medium text-ink-700 transition hover:border-sand-300 hover:bg-sand-50 active:scale-[0.98] disabled:opacity-60"
@@ -351,6 +394,63 @@ export function BentoDashboardSkeleton() {
                 </button>
               </div>
             </div>
+
+            {historyOpen && (
+              <div className="mb-5 rounded-2xl border border-sand-200 bg-sand-50/80 p-4">
+                <div className="mb-2.5 flex items-center justify-between">
+                  <span className="text-xs font-bold text-ink-900">
+                    {user.nickname}님의 최근 이용 · 종료 내역 (7일간 영수증·매너 평가 재확인)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setHistoryOpen(false)}
+                    className="text-[11px] font-medium text-ink-500 hover:text-ink-900"
+                  >
+                    닫기
+                  </button>
+                </div>
+                {historyLoading ? (
+                  <p className="text-xs text-ink-500">이용 내역을 불러오는 중...</p>
+                ) : historyRooms.length === 0 ? (
+                  <p className="text-xs text-ink-500">
+                    아직 완료되거나 해산된 동승 내역이 없습니다.
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                    {historyRooms.map((item) => (
+                      <button
+                        key={`hist-${item.id}`}
+                        type="button"
+                        onClick={() => router.push(`/rooms/${item.id}`)}
+                        className="flex items-center justify-between rounded-xl border border-sand-200 bg-white px-3.5 py-2.5 text-left text-xs transition hover:border-ink-900/30 hover:shadow-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className={cn(
+                                "rounded px-1.5 py-0.5 text-[10px] font-semibold",
+                                item.status === "COMPLETED"
+                                  ? "bg-emerald-100 text-emerald-800"
+                                  : "bg-sand-200 text-ink-600"
+                              )}
+                            >
+                              {item.status === "COMPLETED" ? "정산완료" : "종료"}
+                            </span>
+                            <span className="tnum text-[11px] font-semibold text-ink-500">
+                              {item.departureTime}
+                            </span>
+                          </div>
+                          <p className="mt-1 truncate font-semibold text-ink-900">
+                            {item.origin} → {item.destination}
+                          </p>
+                        </div>
+                        <ArrowRight className="h-3.5 w-3.5 shrink-0 text-ink-400" />
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
 
             {roomsLoading && (
               <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">

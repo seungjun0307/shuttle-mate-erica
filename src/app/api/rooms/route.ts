@@ -1,6 +1,11 @@
 import { enforceRateLimit } from "@/lib/api/rateLimit";
 import { jsonError, jsonSuccess, parseJsonBody } from "@/lib/api/response";
 import { getRoomRepository } from "@/lib/rooms/repository";
+import { RoomDomainError } from "@/lib/rooms/types";
+import {
+  isDepartureTooFarInPast,
+  resolveScheduledDepartureAt,
+} from "@/lib/rooms/time";
 import {
   createRoomSchema,
   listRoomsQuerySchema,
@@ -14,12 +19,14 @@ export async function GET(request: Request) {
     const parsedQuery = listRoomsQuerySchema.parse({
       direction: url.searchParams.get("direction") ?? undefined,
       status: url.searchParams.get("status") ?? undefined,
+      memberId: url.searchParams.get("memberId") ?? undefined,
     });
 
     const repo = getRoomRepository();
     const rooms = await repo.listRooms({
       direction: parsedQuery.direction,
       status: parsedQuery.status,
+      memberId: parsedQuery.memberId,
     });
 
     return jsonSuccess({
@@ -39,6 +46,15 @@ export async function POST(request: Request) {
     enforceRateLimit(request, { bucket: "rooms-create", limit: 30, windowMs: 60_000 });
     const body = await parseJsonBody(request);
     const input = createRoomSchema.parse(body);
+
+    const scheduled = resolveScheduledDepartureAt(input.departureTime);
+    if (isDepartureTooFarInPast(scheduled)) {
+      throw new RoomDomainError(
+        "VALIDATION_ERROR",
+        "이미 지난 출발 시각으로는 택시팟을 만들 수 없습니다. 현재 시각 이후로 선택해 주세요.",
+        400
+      );
+    }
 
     const repo = getRoomRepository();
     const room = await repo.createRoom(input);

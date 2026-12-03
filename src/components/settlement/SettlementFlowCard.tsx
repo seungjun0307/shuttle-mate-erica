@@ -71,6 +71,8 @@ function getActiveStepNumber(
     case "HOST_ESCROW_READY":
     case "VIRTUAL_CARD_ISSUED":
       return 3;
+    case "PENDING_ACK":
+      return 4;
     case "SETTLED":
       return 5;
     default:
@@ -89,6 +91,7 @@ export function SettlementFlowCard({
   const [pgOpen, setPgOpen] = useState(false);
   const [ocrOpen, setOcrOpen] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [disputeReasonInput, setDisputeReasonInput] = useState("");
 
   const mode: SettlementMode = room.settlement?.mode ?? "HOST_CARD_ESCROW";
   const isHostEscrow = mode === "HOST_CARD_ESCROW";
@@ -291,19 +294,70 @@ export function SettlementFlowCard({
   const handleSubmitOcrReceipt = async (params: {
     actualFare: number;
     ocrScenarioLabel: string;
+    fareAdjustmentReason?: string;
   }) => {
-    await callSettlementApi("submit_ocr_receipt", {
+    const updated = await callSettlementApi("submit_ocr_receipt", {
       action: "submit_ocr_receipt",
       userId: currentUserId,
       actualFare: params.actualFare,
       ocrScenarioLabel: params.ocrScenarioLabel,
+      ...(params.fareAdjustmentReason
+        ? { fareAdjustmentReason: params.fareAdjustmentReason }
+        : {}),
     });
+    if (updated.settlement?.stage === "PENDING_ACK") {
+      showToast(
+        "일반 범위를 벗어난 요금이라 동승자 확인(15분 이의제기 대기) 단계로 전환되었습니다.",
+        "warning"
+      );
+      return;
+    }
     showToast(
       isHostEscrow
         ? "영수증 OCR 검증 완료! 방장 계좌 자동 입금 및 동승자 차액 환급이 완료되었습니다."
         : "영수증 OCR 검증 완료! 실요금 1/N 정산 및 차액 환급이 완료되었습니다.",
       "success"
     );
+  };
+
+  const handleConfirmSettlementAck = async () => {
+    if (busyAction) return;
+    try {
+      const updated = await callSettlementApi("confirm_settlement_ack", {
+        action: "confirm_settlement_ack",
+        userId: currentUserId,
+      });
+      showToast(
+        updated.settlement?.stage === "SETTLED"
+          ? "영수증 금액이 확인되어 정산이 최종 확정되었습니다!"
+          : "금액 확인에 동의했습니다. 다른 동승자 확인 시 정산이 확정됩니다.",
+        "success"
+      );
+    } catch {
+      // toast handled
+    }
+  };
+
+  const handleRaiseDispute = async () => {
+    const reason = disputeReasonInput.trim();
+    if (busyAction || reason.length < 2) {
+      showToast("이의 제기 사유를 2자 이상 입력해 주세요.", "warning");
+      return;
+    }
+    try {
+      await callSettlementApi("raise_settlement_dispute", {
+        action: "raise_settlement_dispute",
+        userId: currentUserId,
+        reason,
+      });
+      setDisputeReasonInput("");
+      showToast(
+        "영수증 금액에 이의를 제기해 정산이 보류되었습니다. 방장에게 재확인을 요청하세요.",
+        "warning"
+      );
+    } catch {
+      // toast handled
+    }
   };
 
   const handleResetDemo = async () => {
@@ -943,6 +997,83 @@ export function SettlementFlowCard({
             onDisbandRoom={handleDisbandRoom}
             onToggleCancelVote={handleToggleCancelVote}
           />
+        )}
+
+        {/* STAGE 3.5: 이상 요금(쿠폰 할인/할증) 동승자 확인 · 이의제기 대기 */}
+        {stage === "PENDING_ACK" && room.settlement && (
+          <div className="space-y-4 rounded-3xl border border-amber-200 bg-amber-50/70 p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h4 className="flex items-center gap-1.5 text-sm font-bold text-amber-900">
+                  <AlertCircle className="h-4 w-4 text-accent-amber" />
+                  <span>이상 요금 확인 대기 (이의 제기 윈도우 15분)</span>
+                </h4>
+                <p className="mt-1 text-xs text-amber-800">
+                  제출 요금{" "}
+                  <strong className="tnum">
+                    {(room.settlement.actualFare ?? 0).toLocaleString("ko-KR")}
+                    원
+                  </strong>{" "}
+                  (1인{" "}
+                  <strong className="tnum">
+                    {(room.settlement.actualPerPerson ?? 0).toLocaleString(
+                      "ko-KR"
+                    )}
+                    원
+                  </strong>
+                  ) · 사유:{" "}
+                  <strong>
+                    {room.settlement.fareAdjustmentReason ?? "할인/할증 조정"}
+                  </strong>
+                </p>
+              </div>
+              <span className="tnum rounded-full bg-white px-2.5 py-1 text-[11px] font-bold text-amber-900 shadow-xs">
+                확인 {(room.settlement.ackUserIds ?? []).length}명
+              </span>
+            </div>
+
+            {isMember && (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <button
+                  type="button"
+                  disabled={
+                    Boolean(busyAction) ||
+                    (room.settlement.ackUserIds ?? []).includes(currentUserId)
+                  }
+                  onClick={() => void handleConfirmSettlementAck()}
+                  className="inline-flex items-center justify-center gap-2 rounded-2xl bg-ink-900 px-4 py-3 text-xs font-semibold text-white transition hover:bg-ink-700 disabled:opacity-50"
+                >
+                  <Check className="h-4 w-4" />
+                  <span>
+                    {(room.settlement.ackUserIds ?? []).includes(currentUserId)
+                      ? "내 확인 완료 · 타 동승자 대기 중"
+                      : "금액 확인 · 정산 확정 동의"}
+                  </span>
+                </button>
+
+                {!isHost && (
+                  <div className="flex gap-1.5">
+                    <input
+                      type="text"
+                      maxLength={80}
+                      value={disputeReasonInput}
+                      onChange={(e) => setDisputeReasonInput(e.target.value)}
+                      placeholder="이의 사유 (예: 미터기 금액과 다름)"
+                      className="min-w-0 flex-1 rounded-xl border border-amber-300 bg-white px-3 py-2 text-xs text-ink-900 outline-none focus:border-ink-900"
+                    />
+                    <button
+                      type="button"
+                      disabled={Boolean(busyAction)}
+                      onClick={() => void handleRaiseDispute()}
+                      className="shrink-0 rounded-xl border border-accent-amber bg-white px-3 py-2 text-xs font-semibold text-accent-amber transition hover:bg-accent-amber hover:text-white disabled:opacity-50"
+                    >
+                      이의 제기
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         )}
 
         {/* STAGE 4 / 5: 영수증 OCR 정산 완료 + 동승자 매너 평가 */}

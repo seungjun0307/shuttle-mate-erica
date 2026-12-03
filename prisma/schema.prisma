@@ -67,6 +67,7 @@ enum SettlementStage {
   DEPOSIT_COLLECTING
   HOST_ESCROW_READY
   VIRTUAL_CARD_ISSUED
+  PENDING_ACK
   SETTLED
 }
 
@@ -108,6 +109,11 @@ type RoomSettlement {
   extraChargePerPerson    Int                  @default(0)
   ocrScenarioLabel        String?
   lastEventNotice         String?
+  fareAdjustmentReason    String?
+  ackUserIds              String[]             @default([])
+  disputedBy              String?
+  disputeReason           String?
+  pendingAckExpiresAt     DateTime?
   depositDeadlineAt       DateTime?
   virtualCardExpiresAt    DateTime?
   settlementDeadlineAt    DateTime?
@@ -137,6 +143,8 @@ model Room {
   boardingConfirmedAt  DateTime?
   cancelVotes          String[]        @default([])
   cancelledReason      String?
+  pinnedNotice         String?
+  archiveExpiresAt     DateTime?
   memo                 String
   maxCapacity          Int             @default(4)
   currentCount         Int             @default(1)

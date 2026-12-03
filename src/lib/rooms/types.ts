@@ -42,6 +42,8 @@ export interface RoomDTO {
   boardingConfirmedAt: string | null; // ISO-8601
   cancelVotes: string[];
   cancelledReason: string | null;
+  pinnedNotice: string | null;
+  archiveExpiresAt: string | null;
   memo: string;
   maxCapacity: number;
   currentCount: number;

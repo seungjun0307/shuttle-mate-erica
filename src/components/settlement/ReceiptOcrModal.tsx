@@ -15,6 +15,8 @@ import {
 import {
   buildReceiptOcrPresets,
   calculateFinalSettlement,
+  NORMAL_FARE_MAX_RATIO,
+  NORMAL_FARE_MIN_RATIO,
   validateReceiptFileMeta,
   type ReceiptOcrPreset,
   type SettlementMode,
@@ -31,6 +33,7 @@ interface ReceiptOcrModalProps {
   onSubmitSettlement: (params: {
     actualFare: number;
     ocrScenarioLabel: string;
+    fareAdjustmentReason?: string;
   }) => Promise<void>;
 }
 
@@ -57,6 +60,8 @@ export function ReceiptOcrModal({
   const [scanning, setScanning] = useState(false);
   const [scanned, setScanned] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [customFareInput, setCustomFareInput] = useState<string>("");
+  const [fareAdjustmentReason, setFareAdjustmentReason] = useState("");
 
   // 브라우저 메모리 누수 방지: ObjectURL 정리
   useEffect(() => {
@@ -75,6 +80,8 @@ export function ReceiptOcrModal({
     setScanning(false);
     setScanned(false);
     setSubmitting(false);
+    setCustomFareInput("");
+    setFareAdjustmentReason("");
   }, [open, estimatedFare]);
 
   useEffect(() => {
@@ -125,28 +132,55 @@ export function ReceiptOcrModal({
 
   const handlePickPreset = (preset: ReceiptOcrPreset) => {
     setFileError(null);
+    setCustomFareInput("");
+    setFareAdjustmentReason("");
     setSelectedPreset(preset);
     triggerScanAnimation();
   };
 
+  const parsedCustomFare =
+    customFareInput.trim() !== "" ? Number(customFareInput) : null;
+  const effectiveActualFare =
+    parsedCustomFare !== null &&
+    Number.isFinite(parsedCustomFare) &&
+    parsedCustomFare >= 0
+      ? Math.round(parsedCustomFare)
+      : selectedPreset.actualFare;
+
   const calc = calculateFinalSettlement({
     estimatedFare,
     memberCount,
-    actualFare: selectedPreset.actualFare,
+    actualFare: effectiveActualFare,
     mode,
   });
   const isHostEscrow = mode === "HOST_CARD_ESCROW";
+  const isOutsideNormalRange =
+    effectiveActualFare < Math.round(estimatedFare * NORMAL_FARE_MIN_RATIO) ||
+    effectiveActualFare > Math.round(estimatedFare * NORMAL_FARE_MAX_RATIO);
+  const exceedsUnexplainedLimit = effectiveActualFare > estimatedFare * 2;
 
   const handleConfirm = async () => {
     if (submitting) return;
+    if (exceedsUnexplainedLimit && fareAdjustmentReason.trim().length < 2) {
+      setFileError(
+        "예상 요금의 200%를 초과하는 영수증은 할증/경유 사유를 2자 이상 입력해야 제출할 수 있습니다."
+      );
+      return;
+    }
+    setFileError(null);
     setSubmitting(true);
     try {
       const label = uploadedFileName
-        ? `업로드 영수증 OCR (${selectedPreset.title})`
-        : `${selectedPreset.title} · 모의 OCR (${selectedPreset.confidence}%)`;
+        ? `업로드 영수증 OCR (${effectiveActualFare.toLocaleString("ko-KR")}원)`
+        : parsedCustomFare !== null
+          ? `쿠폰/직접 인식 영수증 (${effectiveActualFare.toLocaleString("ko-KR")}원)`
+          : `${selectedPreset.title} · 모의 OCR (${selectedPreset.confidence}%)`;
       await onSubmitSettlement({
         actualFare: calc.actualFare,
         ocrScenarioLabel: label,
+        ...(fareAdjustmentReason.trim().length >= 2
+          ? { fareAdjustmentReason: fareAdjustmentReason.trim() }
+          : {}),
       });
       onClose();
     } finally {
@@ -251,6 +285,58 @@ export function ReceiptOcrModal({
                   </button>
                 );
               })}
+            </div>
+
+            {/* 할인·쿠폰(0원~) 또는 심야할증(>200%) 실결제 금액 직접 보정 */}
+            <div className="mt-3 rounded-2xl border border-sand-200/80 bg-sand-50/70 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label
+                  htmlFor="custom-actual-fare"
+                  className="text-[11px] font-semibold text-ink-700"
+                >
+                  쿠폰 적용(0원~) · 할증 요금 직접 보정 (선택)
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCustomFareInput("0");
+                      setFareAdjustmentReason("카카오 T 쿠폰 전액 할인");
+                    }}
+                    className="rounded-lg border border-sand-300 bg-white px-2 py-0.5 text-[10px] font-semibold text-ink-600 hover:bg-sand-100"
+                  >
+                    쿠폰 0원 적용
+                  </button>
+                  <input
+                    id="custom-actual-fare"
+                    type="number"
+                    min={0}
+                    max={100000}
+                    step={100}
+                    value={customFareInput}
+                    onChange={(e) => setCustomFareInput(e.target.value)}
+                    placeholder="직접 입력(원)"
+                    className="tnum w-28 rounded-lg border border-sand-300 bg-white px-2.5 py-1 text-right text-xs font-semibold text-ink-900 outline-none focus:border-ink-900"
+                  />
+                </div>
+              </div>
+              {isOutsideNormalRange && (
+                <div className="mt-2.5 space-y-1.5 border-t border-sand-200/80 pt-2.5">
+                  <p className="text-[11px] font-medium text-accent-amber">
+                    예상 요금의 50% 미만(할인) 또는 150% 초과(할증) 금액입니다. 제출 시{" "}
+                    <strong>동승자 확인(15분 이의제기 대기)</strong> 단계로 안전하게
+                    진행됩니다.
+                  </p>
+                  <input
+                    type="text"
+                    maxLength={80}
+                    value={fareAdjustmentReason}
+                    onChange={(e) => setFareAdjustmentReason(e.target.value)}
+                    placeholder="사유 입력 (예: 심야할증·정체 우회 / 개인 쿠폰 적용)"
+                    className="w-full rounded-xl border border-sand-300 bg-white px-3 py-1.5 text-xs text-ink-900 outline-none focus:border-ink-900"
+                  />
+                </div>
+              )}
             </div>
           </div>
 
