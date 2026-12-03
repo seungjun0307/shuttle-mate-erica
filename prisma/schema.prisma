@@ -108,6 +108,9 @@ type RoomSettlement {
   extraChargePerPerson    Int                  @default(0)
   ocrScenarioLabel        String?
   lastEventNotice         String?
+  depositDeadlineAt       DateTime?
+  virtualCardExpiresAt    DateTime?
+  settlementDeadlineAt    DateTime?
   settledAt               DateTime?
   updatedAt               DateTime
 }
@@ -123,25 +126,30 @@ model UserTrust {
 }
 
 model Room {
-  id            String          @id @default(auto()) @map("_id") @db.ObjectId
-  hostId        String
-  direction     RoomDirection
-  origin        String
-  destination   String
-  departureTime String
-  memo          String
-  maxCapacity   Int             @default(4)
-  currentCount  Int             @default(1)
-  estimatedFare Int             @default(6000)
-  totalFare     Int?
-  taxiPlate     String?
-  status        RoomStatus      @default(RECRUITING)
-  members       RoomMember[]
-  messages      RoomMessage[]
-  reviews       RoomReview[]
-  settlement    RoomSettlement?
-  createdAt     DateTime        @default(now())
-  updatedAt     DateTime        @updatedAt
+  id                   String          @id @default(auto()) @map("_id") @db.ObjectId
+  hostId               String
+  direction            RoomDirection
+  origin               String
+  destination          String
+  departureTime        String
+  scheduledDepartureAt DateTime?
+  recruitExpiresAt     DateTime?
+  boardingConfirmedAt  DateTime?
+  cancelVotes          String[]        @default([])
+  cancelledReason      String?
+  memo                 String
+  maxCapacity          Int             @default(4)
+  currentCount         Int             @default(1)
+  estimatedFare        Int             @default(6000)
+  totalFare            Int?
+  taxiPlate            String?
+  status               RoomStatus      @default(RECRUITING)
+  members              RoomMember[]
+  messages             RoomMessage[]
+  reviews              RoomReview[]
+  settlement           RoomSettlement?
+  createdAt            DateTime        @default(now())
+  updatedAt            DateTime        @updatedAt
 
   @@index([status, direction, createdAt])
   @@map("rooms")

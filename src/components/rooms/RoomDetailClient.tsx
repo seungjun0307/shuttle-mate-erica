@@ -9,6 +9,7 @@ import {
   BadgeCheck,
   CarTaxiFront,
   Check,
+  CheckCircle2,
   Clock,
   Copy,
   CreditCard,
@@ -27,6 +28,8 @@ import {
   Sparkles,
   UserPlus,
   Users,
+  Vote,
+  XCircle,
 } from "lucide-react";
 import {
   DEMO_PERSONAS,
@@ -48,6 +51,7 @@ import {
 import type { RoomDTO } from "@/lib/rooms/types";
 import { getKstClock } from "@/lib/shuttle";
 import { cn } from "@/lib/cn";
+import { isTomorrowInKst } from "@/lib/rooms/time";
 
 interface RoomDetailClientProps {
   roomId: string;
@@ -93,6 +97,7 @@ export function RoomDetailClient({ roomId }: RoomDetailClientProps) {
   const [sendingChat, setSendingChat] = useState(false);
   const [plateInput, setPlateInput] = useState("");
   const [savingPlate, setSavingPlate] = useState(false);
+  const [lifecycleBusy, setLifecycleBusy] = useState<string | null>(null);
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -162,6 +167,10 @@ export function RoomDetailClient({ roomId }: RoomDetailClientProps) {
     settlementStage === "HOST_ESCROW_READY" ||
     settlementStage === "VIRTUAL_CARD_ISSUED" ||
     settlementStage === "SETTLED";
+  const majorityNeeded = Math.floor(room.members.length / 2) + 1;
+  const cancelVotesCount = room.cancelVotes.length;
+  const hasVotedCancel = room.cancelVotes.includes(user.userId);
+  const tomorrowDeparture = isTomorrowInKst(room.scheduledDepartureAt);
 
   const scrollToSettlement = () => {
     document
@@ -340,6 +349,59 @@ export function RoomDetailClient({ roomId }: RoomDetailClientProps) {
       showToast("네트워크 오류가 발생했습니다.", "warning");
     } finally {
       setLeaving(false);
+    }
+  };
+
+  const handleLifecycleAction = async (
+    action: "disband_room" | "toggle_cancel_vote"
+  ) => {
+    if (lifecycleBusy) return;
+    setLifecycleBusy(action);
+    try {
+      const response = await fetch(
+        `/api/rooms/${encodeURIComponent(room.id)}/settlement`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action, userId: user.userId }),
+        }
+      );
+      const payload = (await response.json().catch(() => null)) as {
+        ok?: boolean;
+        room?: RoomDTO;
+        message?: string;
+      } | null;
+
+      if (!response.ok || !payload?.ok || !payload.room) {
+        showToast(payload?.message ?? "요청 처리에 실패했습니다.", "warning");
+        return;
+      }
+
+      setRoom(payload.room);
+      if (action === "disband_room") {
+        showToast(
+          payload.room.cancelledReason ?? "택시팟이 해산되었습니다.",
+          "success"
+        );
+      } else if (payload.room.status === "CANCELLED") {
+        showToast(
+          payload.room.cancelledReason ??
+            "합의 취소로 택시팟이 해산되고 100% 자동 환불되었습니다.",
+          "success"
+        );
+      } else {
+        const voted = payload.room.cancelVotes.includes(user.userId);
+        const nextNeed = Math.floor(payload.room.members.length / 2) + 1;
+        showToast(
+          voted
+            ? `합의 취소를 요청했습니다. (${payload.room.cancelVotes.length}/${nextNeed}명)`
+            : "합의 취소 요청을 철회했습니다."
+        );
+      }
+    } catch {
+      showToast("네트워크 오류가 발생했습니다.", "warning");
+    } finally {
+      setLifecycleBusy(null);
     }
   };
 
@@ -523,8 +585,14 @@ export function RoomDetailClient({ roomId }: RoomDetailClientProps) {
                 </span>
                 <span className="tnum inline-flex items-center gap-1 rounded-full bg-sand-100 px-2.5 py-1 text-[11px] font-semibold text-ink-700">
                   <Clock className="h-3 w-3 text-ink-400" />
-                  {room.departureTime} 출발
+                  {tomorrowDeparture ? `내일 ${room.departureTime}` : room.departureTime} 출발
                 </span>
+                {room.boardingConfirmedAt && !isCancelled && !isCompleted && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-700">
+                    <CheckCircle2 className="h-3 w-3" />
+                    탑승 확인됨
+                  </span>
+                )}
               </div>
 
               <span className="tnum text-xs font-bold text-ink-900">
@@ -635,31 +703,137 @@ export function RoomDetailClient({ roomId }: RoomDetailClientProps) {
 
                 {!isCompleted &&
                   (isLeaveLocked ? (
-                    <span
-                      title="전원 예치가 완료되어 임의 퇴장이 잠겨 있습니다. 합의 취소는 방장의 운행 취소를 이용해 주세요."
-                      className="inline-flex items-center justify-center gap-1.5 rounded-2xl border border-sand-200 bg-sand-50 px-4 py-3.5 text-xs font-semibold text-ink-400"
-                    >
-                      <Lock className="h-3.5 w-3.5" />
-                      <span>예치 완료 · 임의 퇴장 잠금</span>
-                    </span>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={leaving}
-                      onClick={handleLeave}
-                      className="inline-flex items-center justify-center gap-1.5 rounded-2xl border border-sand-300 bg-white px-4 py-3.5 text-xs font-semibold text-ink-700 transition hover:border-accent-amber/50 hover:bg-accent-amber/5 hover:text-accent-amber active:scale-[0.98] disabled:opacity-50"
-                    >
-                      {leaving ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <div className="flex flex-wrap items-center gap-2">
+                      {isHost ? (
+                        <button
+                          type="button"
+                          disabled={Boolean(lifecycleBusy)}
+                          onClick={() => void handleLifecycleAction("disband_room")}
+                          className="inline-flex items-center justify-center gap-1.5 rounded-2xl border border-accent-amber/50 bg-accent-amber/5 px-4 py-3.5 text-xs font-semibold text-accent-amber transition hover:bg-accent-amber/10 active:scale-[0.98] disabled:opacity-50"
+                        >
+                          {lifecycleBusy === "disband_room" ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <XCircle className="h-3.5 w-3.5" />
+                          )}
+                          <span>운행 취소 · 방 해산</span>
+                        </button>
+                      ) : !room.boardingConfirmedAt ? (
+                        <button
+                          type="button"
+                          disabled={Boolean(lifecycleBusy)}
+                          onClick={() =>
+                            void handleLifecycleAction("toggle_cancel_vote")
+                          }
+                          className={cn(
+                            "inline-flex items-center justify-center gap-1.5 rounded-2xl border px-4 py-3.5 text-xs font-semibold transition active:scale-[0.98] disabled:opacity-50",
+                            hasVotedCancel
+                              ? "border-accent-amber bg-accent-amber/10 text-accent-amber"
+                              : "border-sand-300 bg-white text-ink-700 hover:border-accent-amber/50 hover:text-accent-amber"
+                          )}
+                        >
+                          {lifecycleBusy === "toggle_cancel_vote" ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Vote className="h-3.5 w-3.5" />
+                          )}
+                          <span>
+                            {hasVotedCancel
+                              ? `취소 동의 중 (${cancelVotesCount}/${majorityNeeded})`
+                              : `합의 취소 (${cancelVotesCount}/${majorityNeeded})`}
+                          </span>
+                        </button>
                       ) : (
-                        <LogOut className="h-3.5 w-3.5" />
+                        <span
+                          title="방장이 택시 탑승 확인을 완료해 정산 대기 중입니다. 정산 기한 내 미제출 시 100% 자동 환불됩니다."
+                          className="inline-flex items-center justify-center gap-1.5 rounded-2xl border border-sand-200 bg-sand-50 px-4 py-3.5 text-xs font-semibold text-ink-500"
+                        >
+                          <Lock className="h-3.5 w-3.5" />
+                          <span>탑승 완료 · 정산 대기</span>
+                        </span>
                       )}
-                      <span>
-                        {isHost ? "방장 퇴장(권한 위임)" : "팟 나가기"}
-                      </span>
-                    </button>
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-2">
+                      {!room.boardingConfirmedAt && isMatched && (
+                        <button
+                          type="button"
+                          disabled={Boolean(lifecycleBusy)}
+                          onClick={() =>
+                            void handleLifecycleAction("toggle_cancel_vote")
+                          }
+                          className={cn(
+                            "inline-flex items-center justify-center gap-1.5 rounded-2xl border px-3.5 py-3.5 text-xs font-semibold transition active:scale-[0.98] disabled:opacity-50",
+                            hasVotedCancel
+                              ? "border-accent-amber bg-accent-amber/10 text-accent-amber"
+                              : "border-sand-300 bg-white text-ink-700 hover:border-accent-amber/50 hover:text-accent-amber"
+                          )}
+                        >
+                          {lifecycleBusy === "toggle_cancel_vote" ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Vote className="h-3.5 w-3.5" />
+                          )}
+                          <span>
+                            합의 취소 ({cancelVotesCount}/{majorityNeeded})
+                          </span>
+                        </button>
+                      )}
+                      {isHost && (
+                        <button
+                          type="button"
+                          disabled={Boolean(lifecycleBusy)}
+                          onClick={() => void handleLifecycleAction("disband_room")}
+                          className="inline-flex items-center justify-center gap-1.5 rounded-2xl border border-accent-amber/40 bg-white px-3.5 py-3.5 text-xs font-semibold text-accent-amber transition hover:bg-accent-amber/5 active:scale-[0.98] disabled:opacity-50"
+                        >
+                          {lifecycleBusy === "disband_room" ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <XCircle className="h-3.5 w-3.5" />
+                          )}
+                          <span>방 해산</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={leaving}
+                        onClick={handleLeave}
+                        className="inline-flex items-center justify-center gap-1.5 rounded-2xl border border-sand-300 bg-white px-4 py-3.5 text-xs font-semibold text-ink-700 transition hover:border-accent-amber/50 hover:bg-accent-amber/5 hover:text-accent-amber active:scale-[0.98] disabled:opacity-50"
+                      >
+                        {leaving ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <LogOut className="h-3.5 w-3.5" />
+                        )}
+                        <span>
+                          {isHost ? "방장 퇴장(권한 위임)" : "팟 나가기"}
+                        </span>
+                      </button>
+                    </div>
                   ))}
               </>
+            )}
+
+            {isCancelled && (
+              <div className="flex w-full flex-col gap-3 rounded-2xl border border-sand-300 bg-sand-50 p-4 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <p className="text-xs font-bold text-ink-900">
+                    종료 · 해산된 택시팟입니다
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-ink-600">
+                    {room.cancelledReason ??
+                      "운행이 취소되었으며 보관 중이던 예치금은 100% 환불되었습니다."}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => router.push("/")}
+                  className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-ink-900 px-4 py-2.5 text-xs font-semibold text-white transition hover:bg-ink-700"
+                >
+                  <span>새 택시팟 찾으러 가기</span>
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </button>
+              </div>
             )}
           </div>
         </BentoCard>

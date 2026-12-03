@@ -30,6 +30,7 @@ import {
 import type { RoomDTO } from "@/lib/rooms/types";
 import type { DayType, RouteDirection } from "@/lib/shuttle";
 import { cn } from "@/lib/cn";
+import { isTomorrowInKst } from "@/lib/rooms/time";
 
 const BASE_TAXI_FARE = 6000;
 const SPLIT_OPTIONS = [2, 3, 4] as const;
@@ -434,7 +435,10 @@ export function BentoDashboardSkeleton() {
                             )}
                           </div>
                           <span className="tnum whitespace-nowrap text-xs font-semibold text-ink-900">
-                            {room.departureTime} 출발
+                            {isTomorrowInKst(room.scheduledDepartureAt)
+                              ? `내일 ${room.departureTime}`
+                              : room.departureTime}{" "}
+                            출발
                           </span>
                         </div>
 

@@ -52,6 +52,9 @@ export interface RoomSettlementDTO {
   extraChargePerPerson: number;
   ocrScenarioLabel: string | null;
   lastEventNotice: string | null;
+  depositDeadlineAt?: string | null;
+  virtualCardExpiresAt?: string | null;
+  settlementDeadlineAt?: string | null;
   settledAt: string | null;
   updatedAt: string;
 }

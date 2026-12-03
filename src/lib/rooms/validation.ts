@@ -222,6 +222,25 @@ export const settlementActionSchema = z.discriminatedUnion("action", [
     .strict(),
   z
     .object({
+      action: z.literal("disband_room"),
+      userId: userIdSchema,
+      reason: safeText(2, 80, "취소 사유").optional(),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal("toggle_cancel_vote"),
+      userId: userIdSchema,
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal("confirm_boarding"),
+      userId: userIdSchema,
+    })
+    .strict(),
+  z
+    .object({
       action: z.literal("reset_demo"),
       userId: userIdSchema,
     })

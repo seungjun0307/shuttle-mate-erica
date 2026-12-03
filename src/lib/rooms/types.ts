@@ -37,6 +37,11 @@ export interface RoomDTO {
   origin: string;
   destination: string;
   departureTime: string; // HH:MM
+  scheduledDepartureAt: string | null; // ISO-8601
+  recruitExpiresAt: string | null; // ISO-8601
+  boardingConfirmedAt: string | null; // ISO-8601
+  cancelVotes: string[];
+  cancelledReason: string | null;
   memo: string;
   maxCapacity: number;
   currentCount: number;

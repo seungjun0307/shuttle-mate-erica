@@ -26,6 +26,7 @@ interface SettlementResultViewProps {
   settlement: RoomSettlementDTO;
   currentUserId: string;
   isMember: boolean;
+  isHost: boolean;
   resetting: boolean;
   onResetDemo: () => Promise<void>;
   onRoomUpdated: (room: RoomDTO) => void;
@@ -51,6 +52,7 @@ export function SettlementResultView({
   settlement,
   currentUserId,
   isMember,
+  isHost,
   resetting,
   onResetDemo,
   onRoomUpdated,
@@ -236,7 +238,7 @@ export function SettlementResultView({
             </div>
           </div>
 
-          {isDemoMode && (
+          {isDemoMode && isHost && (
             <button
               type="button"
               disabled={resetting}

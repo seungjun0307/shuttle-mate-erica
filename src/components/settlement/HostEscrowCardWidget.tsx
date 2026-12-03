@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  CheckCircle2,
   Clock,
   Landmark,
   Loader2,
@@ -8,6 +9,8 @@ import {
   ScanLine,
   ShieldCheck,
   Sparkles,
+  Vote,
+  XCircle,
 } from "lucide-react";
 
 interface HostEscrowCardWidgetProps {
@@ -16,9 +19,17 @@ interface HostEscrowCardWidgetProps {
   preDepositPerPerson: number;
   hostPayoutAccountMasked: string;
   isHost: boolean;
-  cancelling: boolean;
+  isMember: boolean;
+  boardingConfirmedAt: string | null;
+  cancelVotesCount: number;
+  majorityNeeded: number;
+  hasVotedCancel: boolean;
+  busyAction: string | null;
   onOpenReceiptOcr: () => void;
+  onConfirmBoarding: () => Promise<void>;
   onCancelSettlement: () => Promise<void>;
+  onDisbandRoom: () => Promise<void>;
+  onToggleCancelVote: () => Promise<void>;
 }
 
 export function HostEscrowCardWidget({
@@ -27,10 +38,22 @@ export function HostEscrowCardWidget({
   preDepositPerPerson,
   hostPayoutAccountMasked,
   isHost,
-  cancelling,
+  isMember,
+  boardingConfirmedAt,
+  cancelVotesCount,
+  majorityNeeded,
+  hasVotedCancel,
+  busyAction,
   onOpenReceiptOcr,
+  onConfirmBoarding,
   onCancelSettlement,
+  onDisbandRoom,
+  onToggleCancelVote,
 }: HostEscrowCardWidgetProps) {
+  const cancelling = busyAction === "cancel_settlement";
+  const disbanding = busyAction === "disband_room";
+  const confirmingBoarding = busyAction === "confirm_boarding";
+  const votingCancel = busyAction === "toggle_cancel_vote";
   return (
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-5">
       {/* 좌측: 원장 기반 에스크로 보관 확인 & 방장 정산 계좌 카드 */}
@@ -135,35 +158,101 @@ export function HostEscrowCardWidget({
         <div className="mt-4 space-y-2 border-t border-sand-200/80 pt-3">
           {isHost ? (
             <>
+              {boardingConfirmedAt ? (
+                <div className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-emerald-100/80 px-3 py-2 text-[11px] font-semibold text-emerald-800">
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  <span>택시 탑승 확인 완료 · 합의 취소 잠금됨</span>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled={Boolean(busyAction)}
+                  onClick={() => void onConfirmBoarding()}
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-2xl border border-emerald-600/35 bg-emerald-50 px-4 py-2 text-[11px] font-semibold text-emerald-800 transition hover:bg-emerald-100 disabled:opacity-50"
+                >
+                  {confirmingBoarding ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                  )}
+                  <span>택시 탑승 완료 (결제 진행 · 취소 잠금)</span>
+                </button>
+              )}
               <button
                 type="button"
+                disabled={Boolean(busyAction)}
                 onClick={onOpenReceiptOcr}
-                className="inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-ink-900 px-4 py-3 text-xs font-semibold text-white shadow-sm transition hover:bg-ink-700 active:scale-[0.98]"
+                className="inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-ink-900 px-4 py-3 text-xs font-semibold text-white shadow-sm transition hover:bg-ink-700 active:scale-[0.98] disabled:opacity-50"
               >
                 <ScanLine className="h-4 w-4" />
                 <span>하차 완료 · 영수증 OCR 정산하기</span>
               </button>
-              <button
-                type="button"
-                disabled={cancelling}
-                onClick={() => void onCancelSettlement()}
-                className="inline-flex w-full items-center justify-center gap-1.5 rounded-2xl border border-sand-300 bg-white px-4 py-2 text-[11px] font-semibold text-ink-600 transition hover:border-accent-amber/50 hover:bg-accent-amber/5 hover:text-accent-amber disabled:opacity-50"
-              >
-                {cancelling ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <RotateCcw className="h-3.5 w-3.5" />
-                )}
-                <span>탑승 전 운행 취소 · 전원 100% 환불</span>
-              </button>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  disabled={Boolean(busyAction)}
+                  onClick={() => void onCancelSettlement()}
+                  className="inline-flex items-center justify-center gap-1 rounded-xl border border-sand-300 bg-white px-2.5 py-2 text-[11px] font-semibold text-ink-600 transition hover:border-sand-400 hover:bg-sand-100 disabled:opacity-50"
+                >
+                  {cancelling ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <RotateCcw className="h-3 w-3" />
+                  )}
+                  <span>예치만 초기화</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(busyAction)}
+                  onClick={() => void onDisbandRoom()}
+                  className="inline-flex items-center justify-center gap-1 rounded-xl border border-accent-amber/40 bg-white px-2.5 py-2 text-[11px] font-semibold text-accent-amber transition hover:bg-accent-amber/10 disabled:opacity-50"
+                >
+                  {disbanding ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <XCircle className="h-3 w-3" />
+                  )}
+                  <span>방 해산 · 환불</span>
+                </button>
+              </div>
             </>
+          ) : isMember ? (
+            <div className="space-y-2">
+              <div className="flex items-start gap-2 rounded-2xl border border-sand-200 bg-white px-3.5 py-3 text-[11px] font-medium text-ink-600">
+                <Sparkles className="mt-0.5 h-4 w-4 shrink-0 text-accent-amber" />
+                <span>
+                  {boardingConfirmedAt
+                    ? "택시 탑승이 확인되어 결제 진행 중입니다. 정산 기한(24시간) 내 미제출 시 100% 자동 환불됩니다."
+                    : "탑승 전 합의 취소나 방장 응답 지연 시 동승자 합의 취소 투표를 누르면 100% 환불 후 방에서 나갈 수 있습니다."}
+                </span>
+              </div>
+              {!boardingConfirmedAt && (
+                <button
+                  type="button"
+                  disabled={Boolean(busyAction)}
+                  onClick={() => void onToggleCancelVote()}
+                  className={`inline-flex w-full items-center justify-center gap-1.5 rounded-2xl border px-4 py-2.5 text-[11px] font-semibold transition disabled:opacity-50 ${
+                    hasVotedCancel
+                      ? "border-accent-amber bg-accent-amber/10 text-accent-amber"
+                      : "border-sand-300 bg-white text-ink-700 hover:border-accent-amber/50 hover:text-accent-amber"
+                  }`}
+                >
+                  {votingCancel ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Vote className="h-3.5 w-3.5" />
+                  )}
+                  <span>
+                    {hasVotedCancel
+                      ? `합의 취소 동의 중 · 철회 (${cancelVotesCount}/${majorityNeeded}명)`
+                      : `합의 취소 / 방장 잠수 탈출 (${cancelVotesCount}/${majorityNeeded}명)`}
+                  </span>
+                </button>
+              )}
+            </div>
           ) : (
-            <div className="flex items-center gap-2 rounded-2xl border border-sand-200 bg-white px-3.5 py-3 text-[11px] font-medium text-ink-600">
-              <Sparkles className="h-4 w-4 shrink-0 text-accent-amber" />
-              <span>
-                탑승·결제 진행 중에는 임의 퇴장이 제한됩니다. 탑승 전 취소가
-                필요하면 방장에게 운행 취소를 요청해 주세요.
-              </span>
+            <div className="rounded-2xl border border-sand-200 bg-white px-3.5 py-3 text-[11px] font-medium text-ink-500">
+              동승자 전원 예치 완료 · 방장 결제 대기 상태입니다.
             </div>
           )}
         </div>

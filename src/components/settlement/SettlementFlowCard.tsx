@@ -319,6 +319,61 @@ export function SettlementFlowCard({
     }
   };
 
+  const handleConfirmBoarding = async () => {
+    if (busyAction) return;
+    try {
+      await callSettlementApi("confirm_boarding", {
+        action: "confirm_boarding",
+        userId: currentUserId,
+      });
+      showToast("택시 탑승 확인 완료! 결제 보호 잠금이 적용되었습니다.", "success");
+    } catch {
+      // toast handled
+    }
+  };
+
+  const handleDisbandRoom = async () => {
+    if (busyAction) return;
+    try {
+      await callSettlementApi("disband_room", {
+        action: "disband_room",
+        userId: currentUserId,
+      });
+      showToast("택시팟이 해산되었고 보관 중이던 예치금은 100% 자동 환불되었습니다.", "success");
+    } catch {
+      // toast handled
+    }
+  };
+
+  const handleToggleCancelVote = async () => {
+    if (busyAction) return;
+    try {
+      const updated = await callSettlementApi("toggle_cancel_vote", {
+        action: "toggle_cancel_vote",
+        userId: currentUserId,
+      });
+      if (updated.status === "CANCELLED") {
+        showToast(
+          updated.cancelledReason ?? "합의 취소로 택시팟이 해산되고 전액 환불되었습니다.",
+          "success"
+        );
+      } else {
+        const voted = updated.cancelVotes.includes(currentUserId);
+        showToast(
+          voted
+            ? `합의 취소를 요청했습니다. (${updated.cancelVotes.length}/${majorityNeeded}명)`
+            : "합의 취소 요청을 철회했습니다."
+        );
+      }
+    } catch {
+      // toast handled
+    }
+  };
+
+  const majorityNeeded = Math.floor(room.members.length / 2) + 1;
+  const cancelVotesCount = room.cancelVotes.length;
+  const hasVotedCancel = room.cancelVotes.includes(currentUserId);
+
   return (
     <>
       <BentoCard padding="lg" id="settlement-section">
@@ -854,9 +909,17 @@ export function SettlementFlowCard({
             preDepositPerPerson={preDepositPerPerson}
             hostPayoutAccountMasked={hostPayoutAccountMasked}
             isHost={isHost}
-            cancelling={busyAction === "cancel_settlement"}
+            isMember={isMember}
+            boardingConfirmedAt={room.boardingConfirmedAt}
+            cancelVotesCount={cancelVotesCount}
+            majorityNeeded={majorityNeeded}
+            hasVotedCancel={hasVotedCancel}
+            busyAction={busyAction}
             onOpenReceiptOcr={() => setOcrOpen(true)}
+            onConfirmBoarding={handleConfirmBoarding}
             onCancelSettlement={() => handleCancelSettlement(false)}
+            onDisbandRoom={handleDisbandRoom}
+            onToggleCancelVote={handleToggleCancelVote}
           />
         )}
 
@@ -866,10 +929,19 @@ export function SettlementFlowCard({
             roomId={room.id}
             limitAmount={room.settlement.virtualCardLimit}
             collectedEscrowAmount={collectedEscrowAmount}
+            virtualCardExpiresAt={room.settlement.virtualCardExpiresAt}
             isHost={isHost}
-            cancelling={busyAction === "cancel_settlement"}
+            isMember={isMember}
+            boardingConfirmedAt={room.boardingConfirmedAt}
+            cancelVotesCount={cancelVotesCount}
+            majorityNeeded={majorityNeeded}
+            hasVotedCancel={hasVotedCancel}
+            busyAction={busyAction}
             onOpenReceiptOcr={() => setOcrOpen(true)}
+            onConfirmBoarding={handleConfirmBoarding}
             onCancelSettlement={() => handleCancelSettlement(false)}
+            onDisbandRoom={handleDisbandRoom}
+            onToggleCancelVote={handleToggleCancelVote}
           />
         )}
 
@@ -880,6 +952,7 @@ export function SettlementFlowCard({
             settlement={room.settlement}
             currentUserId={currentUserId}
             isMember={isMember}
+            isHost={isHost}
             resetting={busyAction === "reset_demo"}
             onResetDemo={handleResetDemo}
             onRoomUpdated={onRoomUpdated}

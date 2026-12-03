@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import {
   Check,
+  CheckCircle2,
   Clock,
   Copy,
   Eye,
@@ -12,6 +13,8 @@ import {
   ScanLine,
   ShieldCheck,
   Sparkles,
+  Vote,
+  XCircle,
 } from "lucide-react";
 import { useToast } from "@/components/ui/ToastProvider";
 import { copyTextToClipboard } from "@/lib/mobility";
@@ -21,34 +24,67 @@ interface VirtualCardWidgetProps {
   roomId: string;
   limitAmount: number;
   collectedEscrowAmount: number;
+  virtualCardExpiresAt?: string | null;
   isHost: boolean;
-  cancelling: boolean;
+  isMember: boolean;
+  boardingConfirmedAt: string | null;
+  cancelVotesCount: number;
+  majorityNeeded: number;
+  hasVotedCancel: boolean;
+  busyAction: string | null;
   onOpenReceiptOcr: () => void;
+  onConfirmBoarding: () => Promise<void>;
   onCancelSettlement: () => Promise<void>;
+  onDisbandRoom: () => Promise<void>;
+  onToggleCancelVote: () => Promise<void>;
+}
+
+function computeRemainingSeconds(expiresAt?: string | null): number {
+  if (!expiresAt) return 30 * 60;
+  const targetMs = Date.parse(expiresAt);
+  if (!Number.isFinite(targetMs)) return 30 * 60;
+  return Math.max(0, Math.floor((targetMs - Date.now()) / 1000));
 }
 
 export function VirtualCardWidget({
   roomId,
   limitAmount,
   collectedEscrowAmount,
+  virtualCardExpiresAt,
   isHost,
-  cancelling,
+  isMember,
+  boardingConfirmedAt,
+  cancelVotesCount,
+  majorityNeeded,
+  hasVotedCancel,
+  busyAction,
   onOpenReceiptOcr,
+  onConfirmBoarding,
   onCancelSettlement,
+  onDisbandRoom,
+  onToggleCancelVote,
 }: VirtualCardWidgetProps) {
   const { showToast } = useToast();
   const [revealCvc, setRevealCvc] = useState(false);
   const [copiedCard, setCopiedCard] = useState(false);
-  const [secondsLeft, setSecondsLeft] = useState(30 * 60);
+  const [secondsLeft, setSecondsLeft] = useState(() =>
+    computeRemainingSeconds(virtualCardExpiresAt)
+  );
+
+  const cancelling = busyAction === "cancel_settlement";
+  const disbanding = busyAction === "disband_room";
+  const confirmingBoarding = busyAction === "confirm_boarding";
+  const votingCancel = busyAction === "toggle_cancel_vote";
 
   const card = generateMockVirtualCard(roomId, limitAmount);
 
   useEffect(() => {
+    setSecondsLeft(computeRemainingSeconds(virtualCardExpiresAt));
     const id = window.setInterval(() => {
-      setSecondsLeft((prev) => (prev > 0 ? prev - 1 : 0));
+      setSecondsLeft(computeRemainingSeconds(virtualCardExpiresAt));
     }, 1000);
     return () => window.clearInterval(id);
-  }, []);
+  }, [virtualCardExpiresAt]);
 
   const mm = String(Math.floor(secondsLeft / 60)).padStart(2, "0");
   const ss = String(secondsLeft % 60).padStart(2, "0");
@@ -236,35 +272,101 @@ export function VirtualCardWidget({
         <div className="mt-4 space-y-2 border-t border-sand-200/80 pt-3">
           {isHost ? (
             <>
+              {boardingConfirmedAt ? (
+                <div className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-emerald-100/80 px-3 py-2 text-[11px] font-semibold text-emerald-800">
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  <span>택시 탑승 확인 완료 · 합의 취소 잠금됨</span>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled={Boolean(busyAction)}
+                  onClick={() => void onConfirmBoarding()}
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-2xl border border-emerald-600/35 bg-emerald-50 px-4 py-2 text-[11px] font-semibold text-emerald-800 transition hover:bg-emerald-100 disabled:opacity-50"
+                >
+                  {confirmingBoarding ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                  )}
+                  <span>택시 탑승 완료 (결제 진행 · 취소 잠금)</span>
+                </button>
+              )}
               <button
                 type="button"
+                disabled={Boolean(busyAction)}
                 onClick={onOpenReceiptOcr}
-                className="inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-ink-900 px-4 py-3 text-xs font-semibold text-white shadow-sm transition hover:bg-ink-700 active:scale-[0.98]"
+                className="inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-ink-900 px-4 py-3 text-xs font-semibold text-white shadow-sm transition hover:bg-ink-700 active:scale-[0.98] disabled:opacity-50"
               >
                 <ScanLine className="h-4 w-4" />
                 <span>하차 완료 · 영수증 OCR 정산하기</span>
               </button>
-              <button
-                type="button"
-                disabled={cancelling}
-                onClick={() => void onCancelSettlement()}
-                className="inline-flex w-full items-center justify-center gap-1.5 rounded-2xl border border-sand-300 bg-white px-4 py-2 text-[11px] font-semibold text-ink-600 transition hover:border-accent-amber/50 hover:bg-accent-amber/5 hover:text-accent-amber disabled:opacity-50"
-              >
-                {cancelling ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <RotateCcw className="h-3.5 w-3.5" />
-                )}
-                <span>탑승 전 운행 취소 · 카드 폐기 및 전원 환불</span>
-              </button>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  disabled={Boolean(busyAction)}
+                  onClick={() => void onCancelSettlement()}
+                  className="inline-flex items-center justify-center gap-1 rounded-xl border border-sand-300 bg-white px-2.5 py-2 text-[11px] font-semibold text-ink-600 transition hover:border-sand-400 hover:bg-sand-100 disabled:opacity-50"
+                >
+                  {cancelling ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <RotateCcw className="h-3 w-3" />
+                  )}
+                  <span>카드 폐기·재예치</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(busyAction)}
+                  onClick={() => void onDisbandRoom()}
+                  className="inline-flex items-center justify-center gap-1 rounded-xl border border-accent-amber/40 bg-white px-2.5 py-2 text-[11px] font-semibold text-accent-amber transition hover:bg-accent-amber/10 disabled:opacity-50"
+                >
+                  {disbanding ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <XCircle className="h-3 w-3" />
+                  )}
+                  <span>방 해산 · 환불</span>
+                </button>
+              </div>
             </>
+          ) : isMember ? (
+            <div className="space-y-2">
+              <div className="flex items-start gap-2 rounded-2xl border border-sand-200 bg-white px-3.5 py-3 text-[11px] font-medium text-ink-600">
+                <Sparkles className="mt-0.5 h-4 w-4 shrink-0 text-accent-amber" />
+                <span>
+                  {boardingConfirmedAt
+                    ? "택시 탑승이 확인되어 결제 진행 중입니다. 정산 기한(24시간) 내 미제출 시 100% 자동 환불됩니다."
+                    : "탑승 전 합의 취소나 방장 응답 지연 시 동승자 합의 취소 투표를 누르면 100% 환불 후 방에서 나갈 수 있습니다."}
+                </span>
+              </div>
+              {!boardingConfirmedAt && (
+                <button
+                  type="button"
+                  disabled={Boolean(busyAction)}
+                  onClick={() => void onToggleCancelVote()}
+                  className={`inline-flex w-full items-center justify-center gap-1.5 rounded-2xl border px-4 py-2.5 text-[11px] font-semibold transition disabled:opacity-50 ${
+                    hasVotedCancel
+                      ? "border-accent-amber bg-accent-amber/10 text-accent-amber"
+                      : "border-sand-300 bg-white text-ink-700 hover:border-accent-amber/50 hover:text-accent-amber"
+                  }`}
+                >
+                  {votingCancel ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Vote className="h-3.5 w-3.5" />
+                  )}
+                  <span>
+                    {hasVotedCancel
+                      ? `합의 취소 동의 중 · 철회 (${cancelVotesCount}/${majorityNeeded}명)`
+                      : `합의 취소 / 방장 잠수 탈출 (${cancelVotesCount}/${majorityNeeded}명)`}
+                  </span>
+                </button>
+              )}
+            </div>
           ) : (
-            <div className="flex items-center gap-2 rounded-2xl border border-sand-200 bg-white px-3.5 py-3 text-[11px] font-medium text-ink-600">
-              <Sparkles className="h-4 w-4 shrink-0 text-accent-amber" />
-              <span>
-                전원 예치가 완료되어 임의 퇴장이 제한됩니다. 방장이 하차 후
-                영수증을 스캔하면 환급 영수증이 자동 반영됩니다.
-              </span>
+            <div className="rounded-2xl border border-sand-200 bg-white px-3.5 py-3 text-[11px] font-medium text-ink-500">
+              전원 예치 완료 · 1회용 가상카드 결제 대기 상태입니다.
             </div>
           )}
         </div>

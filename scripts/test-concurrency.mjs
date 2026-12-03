@@ -1113,3 +1113,147 @@ test("중복 동승팟 참여 차단: 기존 동승팟 탈퇴 전 다른 방 생
   });
   assert.equal(joined2.room.id, room2.id);
 });
+
+test("Phase 1 교착 해소: 방 해산(disband_room), 동승자 과반/방장잠수 합의취소(toggle_cancel_vote), 탑승확인 잠금(confirm_boarding)", async () => {
+  repo.resetForTesting(false);
+  const room = await repo.createRoom({
+    direction: "toCampus",
+    origin: "한대앞역 2번 출구",
+    destination: "셔틀콕",
+    departureTime: "11:00",
+    memo: "합의취소·해산 테스트",
+    maxCapacity: 3,
+    estimatedFare: 6000,
+    host: { userId: "host_p1", nickname: "방장", trustScore: 44 },
+  });
+  await repo.joinRoomAtomic(room.id, { userId: "p1_p1", nickname: "동승1", trustScore: 40 });
+  await repo.joinRoomAtomic(room.id, { userId: "p2_p1", nickname: "동승2", trustScore: 41 });
+  await repo.processSettlementActionAtomic(room.id, { action: "demo_complete_all_deposits", userId: "host_p1" });
+
+  // 비방장은 disband_room 차단 (403)
+  await assert.rejects(
+    () => repo.processSettlementActionAtomic(room.id, { action: "disband_room", userId: "p1_p1" }),
+    (err) => err.code === "FORBIDDEN" && err.statusCode === 403
+  );
+
+  // 동승자 2명 중 1명 투표 시 아직 유지 (1/2)
+  const v1 = await repo.processSettlementActionAtomic(room.id, {
+    action: "toggle_cancel_vote",
+    userId: "p1_p1",
+  });
+  assert.equal(v1.status, "MATCHED");
+  assert.deepEqual(v1.cancelVotes, ["p1_p1"]);
+
+  // 동승자 2번째 투표 시 과반(2/3) 도달 → 방장 무응답이어도 즉시 CANCELLED + 전원 100% 환불
+  const v2 = await repo.processSettlementActionAtomic(room.id, {
+    action: "toggle_cancel_vote",
+    userId: "p2_p1",
+  });
+  assert.equal(v2.status, "CANCELLED");
+  assert.equal(v2.settlement.collectedEscrowAmount, 0);
+  assert.equal(v2.settlement.deposits.filter((d) => d.status === "REFUNDED").length, 2);
+
+  // 해산 후 p1_p1은 즉시 새 방 생성 가능
+  const newRoom = await repo.createRoom({
+    direction: "toStation",
+    origin: "셔틀콕",
+    destination: "한대앞역",
+    departureTime: "12:00",
+    memo: "해산 후 새 방",
+    maxCapacity: 2,
+    estimatedFare: 6000,
+    host: { userId: "p1_p1", nickname: "동승1", trustScore: 40 },
+  });
+  await repo.joinRoomAtomic(newRoom.id, { userId: "p2_p1", nickname: "동승2", trustScore: 41 });
+  await repo.processSettlementActionAtomic(newRoom.id, { action: "demo_complete_all_deposits", userId: "p1_p1" });
+
+  // 탑승 확인(confirm_boarding) 후에는 동승자 합의 취소 차단(409 SETTLEMENT_LOCKED — 먹튀 방지)
+  const boarded = await repo.processSettlementActionAtomic(newRoom.id, {
+    action: "confirm_boarding",
+    userId: "p1_p1",
+  });
+  assert.ok(boarded.boardingConfirmedAt);
+  await assert.rejects(
+    () => repo.processSettlementActionAtomic(newRoom.id, { action: "toggle_cancel_vote", userId: "p2_p1" }),
+    (err) => err.code === "SETTLEMENT_LOCKED" && err.statusCode === 409
+  );
+
+  // 하지만 방장이 직접 운행 취소 · 해산(disband_room) 시에는 즉시 전원 환불 및 해산
+  const disbanded = await repo.processSettlementActionAtomic(newRoom.id, {
+    action: "disband_room",
+    userId: "p1_p1",
+  });
+  assert.equal(disbanded.status, "CANCELLED");
+  assert.equal(disbanded.settlement.collectedEscrowAmount, 0);
+});
+
+test("Phase 1 단계별 자동만료(Lazy Auto-Expire) & reset_demo 부활 차단", async () => {
+  repo.resetForTesting(false);
+  const rRecruit = await repo.createRoom({
+    direction: "toCampus",
+    origin: "한대앞역 2번 출구",
+    destination: "셔틀콕",
+    departureTime: "09:00",
+    memo: "모집 만료 테스트",
+    maxCapacity: 4,
+    estimatedFare: 6000,
+    host: { userId: "host_exp1", nickname: "방장E1", trustScore: 40 },
+  });
+
+  // 출발+30분 이상 경과 시 모집 방 자동 CANCELLED
+  const expBaseMs = Date.parse(rRecruit.recruitExpiresAt);
+  repo.expireStaleRooms(expBaseMs + 60_000);
+  const afterExp1 = await repo.getRoomById(rRecruit.id);
+  assert.equal(afterExp1.status, "CANCELLED");
+
+  // 충돌 검증: 전원 예치 완료된 방은 recruitExpiresAt가 지났더라도 settlementDeadlineAt(24h) 전에는 유지됨
+  const rEscrow = await repo.createRoom({
+    direction: "toCampus",
+    origin: "한대앞역 2번 출구",
+    destination: "셔틀콕",
+    departureTime: "10:00",
+    memo: "정산 24시간 만료 테스트",
+    maxCapacity: 2,
+    estimatedFare: 6000,
+    host: { userId: "host_exp2", nickname: "방장E2", trustScore: 44 },
+  });
+  await repo.joinRoomAtomic(rEscrow.id, { userId: "pass_exp2", nickname: "동승E2", trustScore: 40 });
+  const locked = await repo.processSettlementActionAtomic(rEscrow.id, {
+    action: "demo_complete_all_deposits",
+    userId: "host_exp2",
+  });
+  assert.equal(locked.recruitExpiresAt, null);
+  const settleDeadlineMs = Date.parse(locked.settlement.settlementDeadlineAt);
+
+  // 2시간 뒤에도 정산 대기 방은 살아 있음
+  repo.expireStaleRooms(settleDeadlineMs - 60_000);
+  const stillAlive = await repo.getRoomById(rEscrow.id);
+  assert.equal(stillAlive.status, "MATCHED");
+
+  // 24시간 정산 기한 초과 시 자동 100% 환불 + CANCELLED
+  repo.expireStaleRooms(settleDeadlineMs + 60_000);
+  const autoRefunded = await repo.getRoomById(rEscrow.id);
+  assert.equal(autoRefunded.status, "CANCELLED");
+  assert.equal(autoRefunded.settlement.collectedEscrowAmount, 0);
+  assert.equal(autoRefunded.settlement.deposits.filter((d) => d.status === "REFUNDED").length, 1);
+
+  // reset_demo 보호: 비방장 차단(403), 그리고 동승자가 이미 새 방에 들어갔다면 부활 차단(409)
+  await assert.rejects(
+    () => repo.processSettlementActionAtomic(rEscrow.id, { action: "reset_demo", userId: "pass_exp2" }),
+    (err) => err.code === "FORBIDDEN" && err.statusCode === 403
+  );
+  await repo.createRoom({
+    direction: "toStation",
+    origin: "셔틀콕",
+    destination: "한대앞역",
+    departureTime: "18:00",
+    memo: "동승자의 새 방",
+    maxCapacity: 3,
+    estimatedFare: 6000,
+    host: { userId: "pass_exp2", nickname: "동승E2", trustScore: 40 },
+  });
+  await assert.rejects(
+    () => repo.processSettlementActionAtomic(rEscrow.id, { action: "reset_demo", userId: "host_exp2" }),
+    (err) => err.code === "ALREADY_IN_ACTIVE_ROOM" && err.statusCode === 409
+  );
+});
