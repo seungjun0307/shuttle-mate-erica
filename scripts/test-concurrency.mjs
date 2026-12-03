@@ -18,6 +18,7 @@ execFileSync(
     "src/lib/privacy.ts",
     "src/lib/settlement.ts",
     "src/lib/api/rateLimit.ts",
+    "src/lib/api/sessionAuth.ts",
     "--module",
     "commonjs",
     "--moduleResolution",
@@ -42,6 +43,7 @@ const validation = require(path.join(outDir, "lib", "rooms", "validation.js"));
 const privacy = require(path.join(outDir, "lib", "privacy.js"));
 const settlement = require(path.join(outDir, "lib", "settlement.js"));
 const rateLimit = require(path.join(outDir, "lib", "api", "rateLimit.js"));
+const sessionAuth = require(path.join(outDir, "lib", "api", "sessionAuth.js"));
 
 const repo = new LocalAtomicRoomRepository();
 
@@ -1369,4 +1371,314 @@ test("Phase 2 이상요금 확인(PENDING_ACK)·이의제기·쿠폰0원·방수
   const history = await repo.listRooms({ status: "HISTORY", memberId: "pax_p2" });
   assert.equal(history.length, 1);
   assert.equal(history[0].id, room.id);
+});
+
+test("Phase 3 동시성: 서로 다른 2개 방 동시 입장(TOCTOU) 경합 시 1건만 성공", async () => {
+  repo.resetForTesting(false);
+  const roomA = await repo.createRoom({
+    direction: "toCampus",
+    origin: "한대앞역 2번 출구",
+    destination: "셔틀콕",
+    departureTime: "11:00",
+    memo: "TOCTOU A",
+    maxCapacity: 4,
+    estimatedFare: 6000,
+    host: { userId: "host_toctou_a", nickname: "방장A", trustScore: 40 },
+  });
+  const roomB = await repo.createRoom({
+    direction: "toCampus",
+    origin: "중앙역 1번 출구",
+    destination: "제1공학관",
+    departureTime: "11:05",
+    memo: "TOCTOU B",
+    maxCapacity: 4,
+    estimatedFare: 7000,
+    host: { userId: "host_toctou_b", nickname: "방장B", trustScore: 40 },
+  });
+
+  const results = await Promise.allSettled([
+    repo.joinRoomAtomic(roomA.id, {
+      userId: "racer_u1",
+      nickname: "경합학우",
+      trustScore: 39,
+    }),
+    repo.joinRoomAtomic(roomB.id, {
+      userId: "racer_u1",
+      nickname: "경합학우",
+      trustScore: 39,
+    }),
+  ]);
+
+  const fulfilled = results.filter((r) => r.status === "fulfilled");
+  const rejected = results.filter((r) => r.status === "rejected");
+  assert.equal(fulfilled.length, 1);
+  assert.equal(rejected.length, 1);
+  assert.equal(rejected[0].reason.code, "ALREADY_IN_ACTIVE_ROOM");
+
+  const joinedRoomId = fulfilled[0].value.room.id;
+  const otherRoomId = joinedRoomId === roomA.id ? roomB.id : roomA.id;
+  await repo.leaveRoomAtomic(joinedRoomId, "racer_u1");
+
+  const secondJoin = await repo.joinRoomAtomic(otherRoomId, {
+    userId: "racer_u1",
+    nickname: "경합학우",
+    trustScore: 39,
+  });
+  assert.equal(secondJoin.room.id, otherRoomId);
+});
+
+test("Phase 3 세션 서명(HMAC x-shuttle-token) 위조·타인사칭·누락 403 차단", () => {
+  const token = sessionAuth.issueSessionToken("erica_seungjun");
+  assert.ok(token.includes("."));
+
+  // 정상 토큰 통과
+  const okReq = new Request("http://localhost/api/rooms", {
+    method: "POST",
+    headers: { "x-shuttle-token": token },
+  });
+  assert.doesNotThrow(() =>
+    sessionAuth.assertAuthorizedActor(okReq, "erica_seungjun")
+  );
+
+  // 토큰 누락 403
+  const missingReq = new Request("http://localhost/api/rooms", {
+    method: "POST",
+  });
+  assert.throws(
+    () => sessionAuth.assertAuthorizedActor(missingReq, "erica_seungjun"),
+    (err) => err.code === "FORBIDDEN" && err.statusCode === 403
+  );
+
+  // 변조된 토큰 403
+  const [payloadPart, sigPart] = token.split(".");
+  const tampered = `${payloadPart}.${sigPart.slice(0, -1)}${sigPart.endsWith("A") ? "B" : "A"}`;
+  const tamperedReq = new Request("http://localhost/api/rooms", {
+    method: "POST",
+    headers: { "x-shuttle-token": tampered },
+  });
+  assert.throws(
+    () => sessionAuth.assertAuthorizedActor(tamperedReq, "erica_seungjun"),
+    (err) => err.code === "FORBIDDEN" && err.statusCode === 403
+  );
+
+  // 타인 userId 사칭 403
+  assert.throws(
+    () => sessionAuth.assertAuthorizedActor(okReq, "erica_jiwoo"),
+    (err) => err.code === "FORBIDDEN" && err.statusCode === 403
+  );
+});
+
+test("Phase 3 서버 닉네임 30일 1회 제한·동승 중 잠금, 비시연 어뷰징(+3/일·7일 동일쌍) 방지, 신고(-2)·demo-fill 검증", async () => {
+  repo.resetForTesting(false);
+  const prevDemoEnv = process.env.NEXT_PUBLIC_DEMO_MODE;
+
+  try {
+    // 1) 동승 중 닉네임 변경 차단 + 퇴장 후 1회 변경 허용 + 2회차 403 차단
+    const activeRoom = await repo.createRoom({
+      direction: "toCampus",
+      origin: "한대앞역 2번 출구",
+      destination: "셔틀콕",
+      departureTime: "13:00",
+      memo: "닉네임 잠금 테스트",
+      maxCapacity: 3,
+      estimatedFare: 6000,
+      host: { userId: "host_nick", nickname: "원래닉", trustScore: 40 },
+    });
+
+    await assert.rejects(
+      () =>
+        repo.updateUserProfileAtomic({
+          userId: "host_nick",
+          nickname: "바꾼닉",
+          previousNickname: "원래닉",
+        }),
+      (err) => err.code === "ALREADY_IN_ACTIVE_ROOM" && err.statusCode === 409
+    );
+
+    // 시연 도우미 fallback 검증 (한 명 이미 다른 방에 있어도 fallback 시연자로 채워짐)
+    const busyOtherRoom = await repo.createRoom({
+      direction: "toStation",
+      origin: "셔틀콕",
+      destination: "중앙역 1번 출구",
+      departureTime: "13:30",
+      memo: "기존 방",
+      maxCapacity: 2,
+      estimatedFare: 6500,
+      host: { userId: "erica_seungjun", nickname: "승준(6조팀장)", trustScore: 44 },
+    });
+    assert.ok(busyOtherRoom.id);
+
+    // 방장 외 사용자 demo-fill 거부
+    await assert.rejects(
+      () =>
+        repo.fillDemoSeatsAtomic(activeRoom.id, {
+          userId: "not_host_u",
+          candidates: [
+            { userId: "erica_seungjun", nickname: "승준(6조팀장)", trustScore: 44 },
+          ],
+        }),
+      (err) => err.code === "FORBIDDEN" && err.statusCode === 403
+    );
+
+    const filled = await repo.fillDemoSeatsAtomic(activeRoom.id, {
+      userId: "host_nick",
+      candidates: [
+        { userId: "erica_seungjun", nickname: "승준(6조팀장)", trustScore: 44 },
+        { userId: "erica_jiwoo", nickname: "지우(프론트)", trustScore: 41 },
+      ],
+    });
+    assert.equal(filled.status, "MATCHED");
+    assert.equal(filled.currentCount, 3);
+    assert.ok(filled.members.some((m) => m.userId.startsWith("sim_seungjun_")));
+
+    // 정산 완료 후 방 종료 -> 닉네임 1회 변경 허용, 2회차 차단
+    await repo.processSettlementActionAtomic(filled.id, {
+      action: "demo_complete_all_deposits",
+      userId: "host_nick",
+    });
+    await repo.processSettlementActionAtomic(filled.id, {
+      action: "submit_ocr_receipt",
+      userId: "host_nick",
+      actualFare: 6000,
+      ocrScenarioLabel: "정상 영수증",
+    });
+
+    const prof1 = await repo.updateUserProfileAtomic({
+      userId: "host_nick",
+      nickname: "새닉네임1",
+      previousNickname: "원래닉",
+    });
+    assert.equal(prof1.nickname, "새닉네임1");
+    assert.equal(prof1.canChangeNickname, false);
+
+    await assert.rejects(
+      () =>
+        repo.updateUserProfileAtomic({
+          userId: "host_nick",
+          nickname: "새닉네임2",
+          previousNickname: "새닉네임1",
+        }),
+      (err) => err.code === "FORBIDDEN" && err.statusCode === 403
+    );
+
+    // 2) 비매너 신고: 2인 이상 신고 누적 시 -2점(1회만), 3명째 중복 감점 없음
+    const rep1 = await repo.addReportAtomic(filled.id, {
+      reporterId: filled.members[1].userId,
+      targetUserId: "host_nick",
+      tag: "NO_SHOW",
+    });
+    assert.equal(rep1.penaltyApplied, false);
+    assert.equal(rep1.targetTrustBonus, 0);
+
+    const rep2 = await repo.addReportAtomic(filled.id, {
+      reporterId: filled.members[2].userId,
+      targetUserId: "host_nick",
+      tag: "HOST_UNRESPONSIVE",
+    });
+    assert.equal(rep2.penaltyApplied, true);
+    assert.equal(rep2.targetTrustBonus, -2);
+
+    // 동일 신고자 중복 신고 409
+    await assert.rejects(
+      () =>
+        repo.addReportAtomic(filled.id, {
+          reporterId: filled.members[1].userId,
+          targetUserId: "host_nick",
+          tag: "RUDE",
+        }),
+      (err) => err.code === "ALREADY_REPORTED" && err.statusCode === 409
+    );
+
+    // 3) 비시연(NEXT_PUBLIC_DEMO_MODE="false") 모드에서 일일 +3점 상한 & 7일 동일쌍 1회 제한 & demo-fill 차단
+    process.env.NEXT_PUBLIC_DEMO_MODE = "false";
+    await assert.rejects(
+      () =>
+        repo.fillDemoSeatsAtomic(filled.id, {
+          userId: "host_nick",
+          candidates: [{ userId: "erica_juno", nickname: "준오(백엔드)" }],
+        }),
+      (err) => err.code === "FORBIDDEN" && err.statusCode === 403
+    );
+
+    const createAndSettleTwoRoom = async (hostId, paxId, time) => {
+      const r = await repo.createRoom({
+        direction: "toCampus",
+        origin: "한대앞역 2번 출구",
+        destination: "셔틀콕",
+        departureTime: time,
+        memo: "어뷰징 방지 검증",
+        maxCapacity: 2,
+        estimatedFare: 6000,
+        host: { userId: hostId, nickname: hostId, trustScore: 40 },
+      });
+      await repo.joinRoomAtomic(r.id, {
+        userId: paxId,
+        nickname: paxId,
+        trustScore: 40,
+      });
+      await repo.processSettlementActionAtomic(r.id, {
+        action: "lock_room",
+        userId: hostId,
+      });
+      await repo.processSettlementActionAtomic(r.id, {
+        action: "pay_deposit",
+        userId: paxId,
+      });
+      await repo.processSettlementActionAtomic(r.id, {
+        action: "submit_ocr_receipt",
+        userId: hostId,
+        actualFare: 6000,
+        ocrScenarioLabel: "정산 완료",
+      });
+      return r.id;
+    };
+
+    // target_farm을 서로 다른 리뷰어 4명이 각각 정산 완료 방에서 평가 → 일일 +3점 상한
+    const f1 = await createAndSettleTwoRoom("target_farm", "rev_u1", "14:00");
+    const r1 = await repo.addReviewAtomic(f1, {
+      reviewerId: "rev_u1",
+      targetUserId: "target_farm",
+      tag: "ON_TIME",
+    });
+    assert.equal(r1.targetTrustBonus, 1);
+
+    // 동일 쌍(rev_u1 -> target_farm) 7일 이내 2번째 방 평가 → 신뢰점수 추가 가산 없음(1 유지)
+    const fDup = await createAndSettleTwoRoom("target_farm", "rev_u1", "14:15");
+    const rDup = await repo.addReviewAtomic(fDup, {
+      reviewerId: "rev_u1",
+      targetUserId: "target_farm",
+      tag: "KIND_RIDE",
+    });
+    assert.equal(rDup.targetTrustBonus, 1);
+
+    const f2 = await createAndSettleTwoRoom("target_farm", "rev_u2", "14:30");
+    const r2 = await repo.addReviewAtomic(f2, {
+      reviewerId: "rev_u2",
+      targetUserId: "target_farm",
+      tag: "ON_TIME",
+    });
+    assert.equal(r2.targetTrustBonus, 2);
+
+    const f3 = await createAndSettleTwoRoom("target_farm", "rev_u3", "14:45");
+    const r3 = await repo.addReviewAtomic(f3, {
+      reviewerId: "rev_u3",
+      targetUserId: "target_farm",
+      tag: "ON_TIME",
+    });
+    assert.equal(r3.targetTrustBonus, 3);
+
+    const f4 = await createAndSettleTwoRoom("target_farm", "rev_u4", "15:00");
+    const r4 = await repo.addReviewAtomic(f4, {
+      reviewerId: "rev_u4",
+      targetUserId: "target_farm",
+      tag: "FAST_SETTLEMENT",
+    });
+    assert.equal(r4.targetTrustBonus, 3);
+  } finally {
+    if (prevDemoEnv === undefined) {
+      delete process.env.NEXT_PUBLIC_DEMO_MODE;
+    } else {
+      process.env.NEXT_PUBLIC_DEMO_MODE = prevDemoEnv;
+    }
+  }
 });

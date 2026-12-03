@@ -17,7 +17,7 @@ export async function fetchUserTrustBonus(
       bonus?: number;
     } | null;
     if (!payload?.ok || typeof payload.bonus !== "number") return null;
-    return Math.max(0, Math.floor(payload.bonus));
+    return Math.trunc(payload.bonus);
   } catch {
     return null;
   }

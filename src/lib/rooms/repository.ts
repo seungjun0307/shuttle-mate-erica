@@ -23,14 +23,17 @@ import {
   type JoinRoomResult,
   type LeaveRoomResult,
   type MemberRole,
+  type ReportTag,
   type ReviewTag,
   type RoomDTO,
   type RoomDirection,
   type RoomMemberDTO,
   type RoomMessageDTO,
+  type RoomReportDTO,
   type RoomReviewDTO,
   type RoomStatus,
   type StorageMode,
+  type UserProfileMetaDTO,
 } from "./types";
 import {
   ARCHIVE_TTL_MS,
@@ -44,11 +47,14 @@ import {
 } from "./time";
 import type {
   CreateMessageInput,
+  CreateReportInput,
   CreateReviewInput,
   CreateRoomInput,
+  DemoFillCandidatesInput,
   JoinRoomInput,
   QuickMatchInput,
   SettlementActionInput,
+  UpdateProfileInput,
   UpdateRoomPatchInput,
   UpdateTaxiPlateInput,
 } from "./validation";
@@ -91,13 +97,38 @@ export interface RoomRepository {
     review: RoomReviewDTO;
     targetTrustBonus: number;
   }>;
+  addReportAtomic(
+    roomId: string,
+    input: CreateReportInput
+  ): Promise<{
+    room: RoomDTO;
+    report: RoomReportDTO;
+    penaltyApplied: boolean;
+    targetTrustBonus: number;
+  }>;
+  fillDemoSeatsAtomic(
+    roomId: string,
+    input: DemoFillCandidatesInput
+  ): Promise<RoomDTO>;
   getUserTrustBonus(userId: string): Promise<number>;
+  getUserProfileMeta(userId: string): Promise<UserProfileMetaDTO>;
+  updateUserProfileAtomic(
+    input: UpdateProfileInput
+  ): Promise<UserProfileMetaDTO>;
 }
 
 const OBJECT_ID_PATTERN = /^[a-fA-F0-9]{24}$/;
 
-/** 학우 1인이 누적할 수 있는 신뢰점수 가산점 상한 (기본 점수 + 가산점 ≤ 100 유지) */
+/** 학우 1인이 누적할 수 있는 신뢰점수 가산·감산 한도 (기본 점수 + bonus ∈ [0, 100]) */
 export const MAX_TRUST_BONUS = 60;
+export const MIN_TRUST_BONUS = -15;
+export const DAILY_REVIEW_CAP = 3;
+export const REVIEW_PAIR_COOLDOWN_MS = 7 * 24 * 60 * 60 * 1000;
+export const NICKNAME_COOLDOWN_MS = 30 * 24 * 60 * 60 * 1000;
+
+function getKstDateString(nowMs = Date.now()): string {
+  return new Date(nowMs + 9 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
 
 const HARD_LOCKED_STAGES: ReadonlySet<SettlementStage> =
   new Set<SettlementStage>([
@@ -1902,6 +1933,15 @@ interface RawMongoReview {
   createdAt: string | Date | RawMongoDate;
 }
 
+interface RawMongoReport {
+  id: string;
+  reporterId: string;
+  targetUserId: string;
+  tag: ReportTag;
+  penaltyApplied?: boolean;
+  createdAt: string | Date | RawMongoDate;
+}
+
 interface RawMongoDeposit {
   id: string;
   userId: string;
@@ -1970,6 +2010,7 @@ interface RawMongoRoomDoc {
   members?: RawMongoMember[];
   messages?: RawMongoMessage[];
   reviews?: RawMongoReview[];
+  reports?: RawMongoReport[];
   settlement?: RawMongoSettlement | null;
   createdAt: string | Date | RawMongoDate;
   updatedAt: string | Date | RawMongoDate;
@@ -2104,6 +2145,14 @@ function mapRawMongoRoom(doc: RawMongoRoomDoc): RoomDTO {
       tag: rev.tag,
       createdAt: normalizeIsoDate(rev.createdAt),
     })),
+    reports: (doc.reports ?? []).map((rep) => ({
+      id: rep.id,
+      reporterId: rep.reporterId,
+      targetUserId: rep.targetUserId,
+      tag: rep.tag,
+      penaltyApplied: Boolean(rep.penaltyApplied),
+      createdAt: normalizeIsoDate(rep.createdAt),
+    })),
     settlement: doc.settlement
       ? {
           mode: doc.settlement.mode ?? "HOST_CARD_ESCROW",
@@ -2197,6 +2246,14 @@ function mapPrismaRoom(record: {
     reviewerId: string;
     targetUserId: string;
     tag: ReviewTag;
+    createdAt: Date;
+  }>;
+  reports: Array<{
+    id: string;
+    reporterId: string;
+    targetUserId: string;
+    tag: ReportTag;
+    penaltyApplied: boolean;
     createdAt: Date;
   }>;
   settlement: {
@@ -2306,6 +2363,14 @@ function mapPrismaRoom(record: {
       tag: rev.tag,
       createdAt: rev.createdAt.toISOString(),
     })),
+    reports: (record.reports ?? []).map((rep) => ({
+      id: rep.id,
+      reporterId: rep.reporterId,
+      targetUserId: rep.targetUserId,
+      tag: rep.tag,
+      penaltyApplied: Boolean(rep.penaltyApplied),
+      createdAt: rep.createdAt.toISOString(),
+    })),
     settlement: record.settlement
       ? {
           mode: record.settlement.mode ?? "HOST_CARD_ESCROW",
@@ -2374,6 +2439,11 @@ class MongoPrismaRoomRepository implements RoomRepository {
             u: { $set: { cancelVotes: [] } },
             multi: true,
           },
+          {
+            q: { reports: { $exists: false } },
+            u: { $set: { reports: [] } },
+            multi: true,
+          },
         ],
       });
       await prisma.$runCommandRaw({
@@ -2411,6 +2481,11 @@ class MongoPrismaRoomRepository implements RoomRepository {
       const patch = evaluateRoomExpiration(dto, nowMs);
       if (!patch) continue;
 
+      const wasEscrowTimeout =
+        patch.nextStatus === "CANCELLED" &&
+        (dto.settlement?.stage === "HOST_ESCROW_READY" ||
+          dto.settlement?.stage === "VIRTUAL_CARD_ISSUED");
+
       const nextMessages = [...dto.messages, patch.systemMessage].slice(-50);
       await prisma.room.update({
         where: { id: dto.id },
@@ -2437,6 +2512,16 @@ class MongoPrismaRoomRepository implements RoomRepository {
           })),
         },
       });
+
+      if (wasEscrowTimeout) {
+        await this.adjustUserTrustBonus(dto.hostId, -2);
+      }
+      if (
+        patch.nextStatus === "COMPLETED" ||
+        patch.nextStatus === "CANCELLED"
+      ) {
+        await this.releaseRoomMemberLocks(dto.id);
+      }
     }
   }
 
@@ -2475,16 +2560,81 @@ class MongoPrismaRoomRepository implements RoomRepository {
     return row?.bonus ?? 0;
   }
 
-  private async bumpUserTrustBonus(userId: string): Promise<number> {
+  private async adjustUserTrustBonus(
+    userId: string,
+    delta: number
+  ): Promise<number> {
     const prisma = getPrismaClient();
     const current = await this.getUserTrustBonus(userId);
-    if (current >= MAX_TRUST_BONUS) return current;
+    const next = Math.max(
+      MIN_TRUST_BONUS,
+      Math.min(MAX_TRUST_BONUS, current + delta)
+    );
     const row = await prisma.userTrust.upsert({
       where: { userId },
-      create: { userId, bonus: 1 },
-      update: { bonus: { increment: 1 } },
+      create: { userId, bonus: next },
+      update: { bonus: next },
     });
     return row.bonus;
+  }
+
+  private async acquireUserActiveLock(
+    userId: string,
+    targetRoomId: string
+  ): Promise<void> {
+    await this.expireStaleRooms();
+    const prisma = getPrismaClient();
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        await prisma.userActiveLock.create({
+          data: { userId, roomId: targetRoomId },
+        });
+        return;
+      } catch (err) {
+        const code = (err as { code?: string } | null)?.code;
+        if (code !== "P2002") {
+          await this.ensureNoActiveRoom(userId, targetRoomId);
+          throw err;
+        }
+
+        const existingLock = await prisma.userActiveLock.findUnique({
+          where: { userId },
+        });
+        if (existingLock && existingLock.roomId === targetRoomId) {
+          return;
+        }
+
+        await this.ensureNoActiveRoom(userId, targetRoomId);
+        // 기존 락이 가리키던 방이 이미 종료/만료된 고아 락이면 안전하게 회수 후 재시도
+        await prisma.userActiveLock.deleteMany({ where: { userId } });
+      }
+    }
+
+    await this.ensureNoActiveRoom(userId, targetRoomId);
+  }
+
+  private async releaseUserActiveLock(
+    userId: string,
+    roomId?: string
+  ): Promise<void> {
+    const prisma = getPrismaClient();
+    try {
+      await prisma.userActiveLock.deleteMany({
+        where: { userId, ...(roomId ? { roomId } : {}) },
+      });
+    } catch {
+      // 이미 해제됨
+    }
+  }
+
+  private async releaseRoomMemberLocks(roomId: string): Promise<void> {
+    const prisma = getPrismaClient();
+    try {
+      await prisma.userActiveLock.deleteMany({ where: { roomId } });
+    } catch {
+      // 무시
+    }
   }
 
   async listRooms(filter?: RoomListFilter): Promise<RoomDTO[]> {
@@ -2579,6 +2729,9 @@ class MongoPrismaRoomRepository implements RoomRepository {
 
   async createRoom(input: CreateRoomInput): Promise<RoomDTO> {
     await this.ensureNoActiveRoom(input.host.userId);
+    const pendingRoomId = `pending-${crypto.randomBytes(6).toString("hex")}`;
+    await this.acquireUserActiveLock(input.host.userId, pendingRoomId);
+
     const prisma = getPrismaClient();
     const now = new Date();
     const scheduledDepartureAt = resolveScheduledDepartureAt(
@@ -2587,37 +2740,49 @@ class MongoPrismaRoomRepository implements RoomRepository {
     );
     const recruitExpiresAt = computeRecruitExpiresAt(scheduledDepartureAt, now);
 
-    const created = await prisma.room.create({
-      data: {
-        hostId: input.host.userId,
-        direction: input.direction,
-        origin: input.origin,
-        destination: input.destination,
-        departureTime: input.departureTime,
-        scheduledDepartureAt,
-        recruitExpiresAt,
-        boardingConfirmedAt: null,
-        cancelVotes: [],
-        cancelledReason: null,
-        memo: input.memo,
-        maxCapacity: input.maxCapacity,
-        currentCount: 1,
-        estimatedFare: input.estimatedFare,
-        status: "RECRUITING",
-        members: [
-          {
-            userId: input.host.userId,
-            nickname: input.host.nickname,
-            role: "HOST",
-            trustScore: input.host.trustScore ?? 37,
-            joinedAt: now,
-          },
-        ],
-        messages: [],
-        reviews: [],
-      },
-    });
-    return mapPrismaRoom(created);
+    try {
+      const created = await prisma.room.create({
+        data: {
+          hostId: input.host.userId,
+          direction: input.direction,
+          origin: input.origin,
+          destination: input.destination,
+          departureTime: input.departureTime,
+          scheduledDepartureAt,
+          recruitExpiresAt,
+          boardingConfirmedAt: null,
+          cancelVotes: [],
+          cancelledReason: null,
+          memo: input.memo,
+          maxCapacity: input.maxCapacity,
+          currentCount: 1,
+          estimatedFare: input.estimatedFare,
+          status: "RECRUITING",
+          members: [
+            {
+              userId: input.host.userId,
+              nickname: input.host.nickname,
+              role: "HOST",
+              trustScore: input.host.trustScore ?? 37,
+              joinedAt: now,
+            },
+          ],
+          messages: [],
+          reviews: [],
+          reports: [],
+        },
+      });
+      await prisma.userActiveLock
+        .updateMany({
+          where: { userId: input.host.userId, roomId: pendingRoomId },
+          data: { roomId: created.id },
+        })
+        .catch(() => {});
+      return mapPrismaRoom(created);
+    } catch (err) {
+      await this.releaseUserActiveLock(input.host.userId, pendingRoomId);
+      throw err;
+    }
   }
 
   async joinRoomAtomic(
@@ -2633,6 +2798,7 @@ class MongoPrismaRoomRepository implements RoomRepository {
     }
 
     await this.ensureNoActiveRoom(input.userId, roomId);
+    await this.acquireUserActiveLock(input.userId, roomId);
 
     const prisma = getPrismaClient();
     const nowIso = new Date().toISOString();
@@ -2663,18 +2829,19 @@ class MongoPrismaRoomRepository implements RoomRepository {
 
     if (!rawResult.value) {
       const existing = await this.getRoomById(roomId);
+      if (existing && existing.members.some((m) => m.userId === input.userId)) {
+        throw new RoomDomainError(
+          "ALREADY_JOINED",
+          "이미 해당 택시팟에 참여 중입니다.",
+          409
+        );
+      }
+      await this.releaseUserActiveLock(input.userId, roomId);
       if (!existing) {
         throw new RoomDomainError(
           "ROOM_NOT_FOUND",
           "존재하지 않는 동승 방입니다.",
           404
-        );
-      }
-      if (existing.members.some((m) => m.userId === input.userId)) {
-        throw new RoomDomainError(
-          "ALREADY_JOINED",
-          "이미 해당 택시팟에 참여 중입니다.",
-          409
         );
       }
       if (existing.currentCount >= existing.maxCapacity) {
@@ -2924,6 +3091,8 @@ class MongoPrismaRoomRepository implements RoomRepository {
       });
       room = mapPrismaRoom(updated);
     }
+
+    await this.releaseUserActiveLock(userId, roomId);
 
     return {
       room,
@@ -3224,7 +3393,7 @@ class MongoPrismaRoomRepository implements RoomRepository {
     });
 
     if (trustBonusApplied) {
-      await this.bumpUserTrustBonus(existing.hostId);
+      await this.adjustUserTrustBonus(existing.hostId, 1);
     }
 
     return { room: mapPrismaRoom(updated), trustBonusApplied };
@@ -3333,6 +3502,14 @@ class MongoPrismaRoomRepository implements RoomRepository {
       },
     });
 
+    if (nextStatus === "COMPLETED" || nextStatus === "CANCELLED") {
+      await this.releaseRoomMemberLocks(roomId);
+    } else if (input.action === "reset_demo") {
+      for (const member of existing.members) {
+        await this.acquireUserActiveLock(member.userId, roomId).catch(() => {});
+      }
+    }
+
     return mapPrismaRoom(updated);
   }
 
@@ -3361,7 +3538,45 @@ class MongoPrismaRoomRepository implements RoomRepository {
     }
 
     const prisma = getPrismaClient();
-    const nowIso = new Date().toISOString();
+    const nowDate = new Date();
+    const nowIso = nowDate.toISOString();
+    const todayKey = getKstDateString(nowDate.getTime());
+
+    let awardTrustPoint = true;
+    if (!isDemoModeAllowed()) {
+      const targetMeta = await prisma.userTrust.findUnique({
+        where: { userId: input.targetUserId },
+      });
+      if (
+        targetMeta?.dailyReviewDate === todayKey &&
+        targetMeta.dailyReviewCount >= DAILY_REVIEW_CAP
+      ) {
+        awardTrustPoint = false;
+      }
+
+      if (awardTrustPoint) {
+        const sevenDaysAgo = new Date(
+          nowDate.getTime() - REVIEW_PAIR_COOLDOWN_MS
+        );
+        const recentPair = await prisma.room.findFirst({
+          where: {
+            id: { not: roomId },
+            reviews: {
+              some: {
+                reviewerId: input.reviewerId,
+                targetUserId: input.targetUserId,
+                createdAt: { gte: sevenDaysAgo },
+              },
+            },
+          },
+          select: { id: true },
+        });
+        if (recentPair) {
+          awardTrustPoint = false;
+        }
+      }
+    }
+
     const review: RoomReviewDTO = {
       id: `rev-${crypto.randomBytes(5).toString("hex")}`,
       reviewerId: input.reviewerId,
@@ -3396,15 +3611,21 @@ class MongoPrismaRoomRepository implements RoomRepository {
             createdAt: { $date: nowIso },
           },
         },
-        $inc: { "members.$[target].trustScore": 1 },
+        ...(awardTrustPoint
+          ? { $inc: { "members.$[target].trustScore": 1 } }
+          : {}),
         $set: { updatedAt: { $date: nowIso } },
       },
-      arrayFilters: [
-        {
-          "target.userId": input.targetUserId,
-          "target.trustScore": { $lt: 100 },
-        },
-      ],
+      ...(awardTrustPoint
+        ? {
+            arrayFilters: [
+              {
+                "target.userId": input.targetUserId,
+                "target.trustScore": { $lt: 100 },
+              },
+            ],
+          }
+        : {}),
       new: true,
     })) as unknown as { value?: RawMongoRoomDoc | null };
 
@@ -3461,10 +3682,287 @@ class MongoPrismaRoomRepository implements RoomRepository {
       );
     }
 
-    // 방 단위 중복 방지가 통과한 1회에 한해 영구 신뢰점수 원장에 +1 반영
-    const targetTrustBonus = await this.bumpUserTrustBonus(input.targetUserId);
+    // 방 단위 중복·어뷰징 방지를 통과한 경우에만 영구 신뢰점수 원장에 +1 반영
+    let targetTrustBonus: number;
+    if (awardTrustPoint) {
+      targetTrustBonus = await this.adjustUserTrustBonus(
+        input.targetUserId,
+        1
+      );
+      const existingTarget = await prisma.userTrust.findUnique({
+        where: { userId: input.targetUserId },
+      });
+      const nextDailyCount =
+        existingTarget?.dailyReviewDate === todayKey
+          ? existingTarget.dailyReviewCount + 1
+          : 1;
+      await prisma.userTrust.update({
+        where: { userId: input.targetUserId },
+        data: { dailyReviewDate: todayKey, dailyReviewCount: nextDailyCount },
+      });
+    } else {
+      targetTrustBonus = await this.getUserTrustBonus(input.targetUserId);
+    }
 
     return { room: mapRawMongoRoom(rawResult.value), review, targetTrustBonus };
+  }
+
+  async addReportAtomic(
+    roomId: string,
+    input: CreateReportInput
+  ): Promise<{
+    room: RoomDTO;
+    report: RoomReportDTO;
+    penaltyApplied: boolean;
+    targetTrustBonus: number;
+  }> {
+    if (input.reporterId === input.targetUserId) {
+      throw new RoomDomainError(
+        "VALIDATION_ERROR",
+        "자기 자신은 신고할 수 없습니다.",
+        400
+      );
+    }
+
+    const existing = await this.getRoomById(roomId);
+    if (!existing) {
+      throw new RoomDomainError(
+        "ROOM_NOT_FOUND",
+        "존재하지 않는 동승 방입니다.",
+        404
+      );
+    }
+    if (existing.status === "RECRUITING") {
+      throw new RoomDomainError(
+        "ROOM_NOT_RECRUITING",
+        "인원 확정 이후 또는 종료된 택시팟에서만 비매너 신고를 접수할 수 있습니다.",
+        409
+      );
+    }
+    if (!existing.members.some((m) => m.userId === input.reporterId)) {
+      throw new RoomDomainError(
+        "NOT_A_MEMBER",
+        "택시팟 참여자만 신고할 수 있습니다.",
+        403
+      );
+    }
+    if (!existing.members.some((m) => m.userId === input.targetUserId)) {
+      throw new RoomDomainError(
+        "ROOM_NOT_FOUND",
+        "신고 대상 참여자를 찾을 수 없습니다.",
+        404
+      );
+    }
+    if (
+      existing.reports.some(
+        (r) =>
+          r.reporterId === input.reporterId &&
+          r.targetUserId === input.targetUserId
+      )
+    ) {
+      throw new RoomDomainError(
+        "ALREADY_REPORTED",
+        "이미 해당 학우에 대한 신고가 접수되었습니다.",
+        409
+      );
+    }
+
+    const targetReportsBefore = existing.reports.filter(
+      (r) => r.targetUserId === input.targetUserId
+    );
+    const alreadyPenalized = targetReportsBefore.some((r) => r.penaltyApplied);
+    const isTwoPersonHostTimeout =
+      existing.members.length === 2 &&
+      input.targetUserId === existing.hostId &&
+      Boolean(existing.cancelledReason?.includes("미응답") || existing.cancelledReason?.includes("기한"));
+    const meetsThreshold =
+      targetReportsBefore.length + 1 >= 2 || isTwoPersonHostTimeout;
+    const penaltyApplied = !alreadyPenalized && meetsThreshold;
+
+    const nowDate = new Date();
+    const report: RoomReportDTO = {
+      id: `rep-${crypto.randomBytes(5).toString("hex")}`,
+      reporterId: input.reporterId,
+      targetUserId: input.targetUserId,
+      tag: input.tag,
+      penaltyApplied,
+      createdAt: nowDate.toISOString(),
+    };
+
+    const nextMembers = existing.members.map((m) => ({
+      userId: m.userId,
+      nickname: m.nickname,
+      role: m.role,
+      trustScore:
+        penaltyApplied && m.userId === input.targetUserId
+          ? Math.max(0, m.trustScore - 2)
+          : m.trustScore,
+      joinedAt: new Date(m.joinedAt),
+    }));
+
+    const prisma = getPrismaClient();
+    const updated = await prisma.room.update({
+      where: { id: roomId },
+      data: {
+        members: nextMembers,
+        reports: [...existing.reports, report].map((r) => ({
+          id: r.id,
+          reporterId: r.reporterId,
+          targetUserId: r.targetUserId,
+          tag: r.tag,
+          penaltyApplied: r.penaltyApplied,
+          createdAt: new Date(r.createdAt),
+        })),
+      },
+    });
+
+    const targetTrustBonus = penaltyApplied
+      ? await this.adjustUserTrustBonus(input.targetUserId, -2)
+      : await this.getUserTrustBonus(input.targetUserId);
+
+    return {
+      room: mapPrismaRoom(updated),
+      report,
+      penaltyApplied,
+      targetTrustBonus,
+    };
+  }
+
+  async fillDemoSeatsAtomic(
+    roomId: string,
+    input: DemoFillCandidatesInput
+  ): Promise<RoomDTO> {
+    if (!isDemoModeAllowed()) {
+      throw new RoomDomainError(
+        "FORBIDDEN",
+        "프로덕션 모드에서는 시연 도우미를 사용할 수 없습니다.",
+        403
+      );
+    }
+
+    let currentRoom = await this.getRoomById(roomId);
+    if (!currentRoom) {
+      throw new RoomDomainError(
+        "ROOM_NOT_FOUND",
+        "존재하지 않는 동승 방입니다.",
+        404
+      );
+    }
+    if (currentRoom.hostId !== input.userId) {
+      throw new RoomDomainError(
+        "FORBIDDEN",
+        "시연용 동승자 채우기는 방장만 실행할 수 있습니다.",
+        403
+      );
+    }
+
+    for (const candidate of input.candidates) {
+      if (
+        currentRoom.status !== "RECRUITING" ||
+        currentRoom.currentCount >= currentRoom.maxCapacity
+      ) {
+        break;
+      }
+      try {
+        const res = await this.joinRoomAtomic(roomId, candidate);
+        currentRoom = res.room;
+      } catch (err) {
+        if (
+          err instanceof RoomDomainError &&
+          (err.code === "ALREADY_IN_ACTIVE_ROOM" ||
+            err.code === "ALREADY_JOINED")
+        ) {
+          const fallbackId = `sim_${candidate.userId.replace("erica_", "")}_${roomId.slice(-4)}`;
+          const fallbackNick = `${candidate.nickname.split("(")[0]}·시연`;
+          const res = await this.joinRoomAtomic(roomId, {
+            userId: fallbackId,
+            nickname: fallbackNick,
+            trustScore: candidate.trustScore ?? 40,
+          });
+          currentRoom = res.room;
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    return currentRoom;
+  }
+
+  async getUserProfileMeta(userId: string): Promise<UserProfileMetaDTO> {
+    const prisma = getPrismaClient();
+    const row = await prisma.userTrust.findUnique({ where: { userId } });
+    const changedAtMs = row?.nicknameChangedAt?.getTime() ?? null;
+    const withinCooldown =
+      changedAtMs !== null && Date.now() - changedAtMs < NICKNAME_COOLDOWN_MS;
+    return {
+      userId,
+      nickname: row?.nickname ?? null,
+      nicknameChangedAt:
+        withinCooldown && row?.nicknameChangedAt
+          ? row.nicknameChangedAt.toISOString()
+          : null,
+      canChangeNickname: !withinCooldown,
+      bonus: row?.bonus ?? 0,
+    };
+  }
+
+  async updateUserProfileAtomic(
+    input: UpdateProfileInput
+  ): Promise<UserProfileMetaDTO> {
+    const prisma = getPrismaClient();
+    const existing = await prisma.userTrust.findUnique({
+      where: { userId: input.userId },
+    });
+    const currentServerNick = existing?.nickname ?? input.previousNickname ?? null;
+    const isNicknameChanging =
+      currentServerNick !== null && input.nickname !== currentServerNick;
+
+    if (isNicknameChanging) {
+      await this.ensureNoActiveRoom(input.userId);
+      const changedAtMs = existing?.nicknameChangedAt?.getTime() ?? null;
+      if (
+        changedAtMs !== null &&
+        Date.now() - changedAtMs < NICKNAME_COOLDOWN_MS
+      ) {
+        throw new RoomDomainError(
+          "FORBIDDEN",
+          "신뢰도 보호를 위해 닉네임은 30일에 1회만 변경할 수 있습니다.",
+          403
+        );
+      }
+    }
+
+    const nowDate = new Date();
+    const row = await prisma.userTrust.upsert({
+      where: { userId: input.userId },
+      create: {
+        userId: input.userId,
+        bonus: 0,
+        nickname: input.nickname,
+        nicknameChangedAt: isNicknameChanging ? nowDate : null,
+      },
+      update: {
+        nickname: input.nickname,
+        ...(isNicknameChanging ? { nicknameChangedAt: nowDate } : {}),
+      },
+    });
+
+    const effectiveChangedAtMs = row.nicknameChangedAt?.getTime() ?? null;
+    const withinCooldown =
+      effectiveChangedAtMs !== null &&
+      Date.now() - effectiveChangedAtMs < NICKNAME_COOLDOWN_MS;
+
+    return {
+      userId: input.userId,
+      nickname: row.nickname,
+      nicknameChangedAt:
+        withinCooldown && row.nicknameChangedAt
+          ? row.nicknameChangedAt.toISOString()
+          : null,
+      canChangeNickname: !withinCooldown,
+      bonus: row.bonus,
+    };
   }
 }
 
@@ -3475,7 +3973,15 @@ class MongoPrismaRoomRepository implements RoomRepository {
 interface LocalStoreState {
   rooms: Map<string, RoomDTO>;
   locks: Map<string, Promise<void>>;
+  userLocks?: Map<string, Promise<void>>;
+  userActiveLocks?: Map<string, string>;
   trustBonus?: Map<string, number>;
+  profileMeta?: Map<
+    string,
+    { nickname: string; nicknameChangedAt: string | null }
+  >;
+  dailyReviewMeta?: Map<string, { date: string; count: number }>;
+  pairReviewLog?: Map<string, number>;
   seeded: boolean;
 }
 
@@ -3488,6 +3994,15 @@ function getLocalStoreState(): LocalStoreState {
     globalForLocalStore.__shuttleMateLocalStore = {
       rooms: new Map<string, RoomDTO>(),
       locks: new Map<string, Promise<void>>(),
+      userLocks: new Map<string, Promise<void>>(),
+      userActiveLocks: new Map<string, string>(),
+      trustBonus: new Map<string, number>(),
+      profileMeta: new Map<
+        string,
+        { nickname: string; nicknameChangedAt: string | null }
+      >(),
+      dailyReviewMeta: new Map<string, { date: string; count: number }>(),
+      pairReviewLog: new Map<string, number>(),
       seeded: false,
     };
   }
@@ -3501,6 +4016,7 @@ function cloneRoom(room: RoomDTO): RoomDTO {
     members: room.members.map((m) => ({ ...m })),
     messages: room.messages.map((msg) => ({ ...msg })),
     reviews: room.reviews.map((rev) => ({ ...rev })),
+    reports: (room.reports ?? []).map((rep) => ({ ...rep })),
     settlement: room.settlement
       ? {
           ...room.settlement,
@@ -3576,6 +4092,7 @@ function createSeedRooms(): RoomDTO[] {
         ),
       ],
       reviews: [],
+      reports: [],
       settlement: null,
       createdAt: now,
       updatedAt: now,
@@ -3607,6 +4124,7 @@ function createSeedRooms(): RoomDTO[] {
       ],
       messages: [],
       reviews: [],
+      reports: [],
       settlement: null,
       createdAt: now,
       updatedAt: now,
@@ -3635,6 +4153,7 @@ function createSeedRooms(): RoomDTO[] {
       members: [buildMember("erica_host_03", "야간귀가러", "HOST", 40)],
       messages: [],
       reviews: [],
+      reports: [],
       settlement: null,
       createdAt: now,
       updatedAt: now,
@@ -3647,13 +4166,60 @@ export class LocalAtomicRoomRepository implements RoomRepository {
 
   private ensureSeeded(): LocalStoreState {
     const state = getLocalStoreState();
+    if (!state.userLocks) state.userLocks = new Map<string, Promise<void>>();
+    if (!state.userActiveLocks) state.userActiveLocks = new Map<string, string>();
+    if (!state.trustBonus) state.trustBonus = new Map<string, number>();
+    if (!state.profileMeta) {
+      state.profileMeta = new Map<
+        string,
+        { nickname: string; nicknameChangedAt: string | null }
+      >();
+    }
+    if (!state.dailyReviewMeta) {
+      state.dailyReviewMeta = new Map<string, { date: string; count: number }>();
+    }
+    if (!state.pairReviewLog) {
+      state.pairReviewLog = new Map<string, number>();
+    }
     if (!state.seeded) {
       for (const room of createSeedRooms()) {
         state.rooms.set(room.id, room);
+        if (room.status === "RECRUITING" || room.status === "MATCHED") {
+          for (const member of room.members) {
+            state.userActiveLocks.set(member.userId, room.id);
+          }
+        }
       }
       state.seeded = true;
     }
     return state;
+  }
+
+  private async withUserLock<T>(
+    userId: string,
+    task: () => Promise<T>
+  ): Promise<T> {
+    const state = this.ensureSeeded();
+    const userLocks = state.userLocks!;
+    const previous = userLocks.get(userId) ?? Promise.resolve();
+
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    const tail = previous.then(() => current);
+    userLocks.set(userId, tail);
+
+    await previous;
+    try {
+      return await task();
+    } finally {
+      release();
+      if (userLocks.get(userId) === tail) {
+        userLocks.delete(userId);
+      }
+    }
   }
 
   private async withRoomLock<T>(
@@ -3686,32 +4252,59 @@ export class LocalAtomicRoomRepository implements RoomRepository {
     const state = getLocalStoreState();
     state.rooms.clear();
     state.locks.clear();
+    state.userLocks = new Map<string, Promise<void>>();
+    state.userActiveLocks = new Map<string, string>();
     state.trustBonus = new Map<string, number>();
+    state.profileMeta = new Map<
+      string,
+      { nickname: string; nicknameChangedAt: string | null }
+    >();
+    state.dailyReviewMeta = new Map<string, { date: string; count: number }>();
+    state.pairReviewLog = new Map<string, number>();
     state.seeded = true;
     if (seed) {
       for (const room of createSeedRooms()) {
         state.rooms.set(room.id, room);
+        if (room.status === "RECRUITING" || room.status === "MATCHED") {
+          for (const member of room.members) {
+            state.userActiveLocks.set(member.userId, room.id);
+          }
+        }
       }
     }
   }
 
   private getTrustMap(): Map<string, number> {
     const state = this.ensureSeeded();
-    if (!state.trustBonus) {
-      state.trustBonus = new Map<string, number>();
+    return state.trustBonus!;
+  }
+
+  private releaseRoomMemberLocksLocal(roomId: string): void {
+    const state = this.ensureSeeded();
+    const locks = state.userActiveLocks!;
+    for (const [uid, activeRoomId] of Array.from(locks.entries())) {
+      if (activeRoomId === roomId) {
+        locks.delete(uid);
+      }
     }
-    return state.trustBonus;
   }
 
   async getUserTrustBonus(userId: string): Promise<number> {
     return this.getTrustMap().get(userId) ?? 0;
   }
 
-  private bumpUserTrustBonus(userId: string): number {
+  private adjustUserTrustBonus(userId: string, delta: number): number {
     const map = this.getTrustMap();
-    const next = Math.min(MAX_TRUST_BONUS, (map.get(userId) ?? 0) + 1);
+    const next = Math.max(
+      MIN_TRUST_BONUS,
+      Math.min(MAX_TRUST_BONUS, (map.get(userId) ?? 0) + delta)
+    );
     map.set(userId, next);
     return next;
+  }
+
+  private bumpUserTrustBonus(userId: string): number {
+    return this.adjustUserTrustBonus(userId, 1);
   }
 
   public expireStaleRooms(nowMs = Date.now()): void {
@@ -3720,6 +4313,11 @@ export class LocalAtomicRoomRepository implements RoomRepository {
     for (const room of Array.from(state.rooms.values())) {
       const patch = evaluateRoomExpiration(room, nowMs);
       if (!patch) continue;
+      const wasEscrowTimeout =
+        patch.nextStatus === "CANCELLED" &&
+        (room.settlement?.stage === "HOST_ESCROW_READY" ||
+          room.settlement?.stage === "VIRTUAL_CARD_ISSUED");
+
       room.status = patch.nextStatus;
       room.maxCapacity = patch.nextMaxCapacity;
       room.totalFare = patch.nextTotalFare;
@@ -3735,6 +4333,16 @@ export class LocalAtomicRoomRepository implements RoomRepository {
         room.messages.splice(0, room.messages.length - 50);
       }
       room.updatedAt = nowIso;
+
+      if (wasEscrowTimeout) {
+        this.adjustUserTrustBonus(room.hostId, -2);
+      }
+      if (
+        patch.nextStatus === "COMPLETED" ||
+        patch.nextStatus === "CANCELLED"
+      ) {
+        this.releaseRoomMemberLocksLocal(room.id);
+      }
     }
   }
 
@@ -3820,121 +4428,146 @@ export class LocalAtomicRoomRepository implements RoomRepository {
   }
 
   async createRoom(input: CreateRoomInput): Promise<RoomDTO> {
-    this.ensureNoActiveRoom(input.host.userId);
-    const state = this.ensureSeeded();
-    const nowDate = new Date();
-    const now = nowDate.toISOString();
-    const scheduled = resolveScheduledDepartureAt(input.departureTime, nowDate);
-    const recruitExpiresAt = computeRecruitExpiresAt(
-      scheduled,
-      nowDate
-    ).toISOString();
-    const id = `room-${crypto.randomBytes(6).toString("hex")}`;
+    return this.withUserLock(input.host.userId, async () => {
+      this.ensureNoActiveRoom(input.host.userId);
+      const state = this.ensureSeeded();
+      if (state.userActiveLocks?.has(input.host.userId)) {
+        throw new RoomDomainError(
+          "ALREADY_IN_ACTIVE_ROOM",
+          "이미 다른 동승팟에 참여 중입니다. 기존 동승팟에서 퇴장한 후 이용해 주세요.",
+          409
+        );
+      }
 
-    const room: RoomDTO = {
-      id,
-      hostId: input.host.userId,
-      direction: input.direction,
-      origin: input.origin,
-      destination: input.destination,
-      departureTime: input.departureTime,
-      scheduledDepartureAt: scheduled.toISOString(),
-      recruitExpiresAt,
-      boardingConfirmedAt: null,
-      cancelVotes: [],
-      cancelledReason: null,
-      pinnedNotice: null,
-      archiveExpiresAt: null,
-      memo: input.memo,
-      maxCapacity: input.maxCapacity,
-      currentCount: 1,
-      estimatedFare: input.estimatedFare,
-      totalFare: null,
-      taxiPlate: null,
-      status: "RECRUITING",
-      members: [
-        {
-          userId: input.host.userId,
-          nickname: input.host.nickname,
-          role: "HOST",
-          trustScore: input.host.trustScore ?? 37,
-          joinedAt: now,
-        },
-      ],
-      messages: [],
-      reviews: [],
-      settlement: null,
-      createdAt: now,
-      updatedAt: now,
-    };
+      const nowDate = new Date();
+      const now = nowDate.toISOString();
+      const scheduled = resolveScheduledDepartureAt(input.departureTime, nowDate);
+      const recruitExpiresAt = computeRecruitExpiresAt(
+        scheduled,
+        nowDate
+      ).toISOString();
+      const id = `room-${crypto.randomBytes(6).toString("hex")}`;
 
-    state.rooms.set(id, room);
-    return cloneRoom(room);
+      const room: RoomDTO = {
+        id,
+        hostId: input.host.userId,
+        direction: input.direction,
+        origin: input.origin,
+        destination: input.destination,
+        departureTime: input.departureTime,
+        scheduledDepartureAt: scheduled.toISOString(),
+        recruitExpiresAt,
+        boardingConfirmedAt: null,
+        cancelVotes: [],
+        cancelledReason: null,
+        pinnedNotice: null,
+        archiveExpiresAt: null,
+        memo: input.memo,
+        maxCapacity: input.maxCapacity,
+        currentCount: 1,
+        estimatedFare: input.estimatedFare,
+        totalFare: null,
+        taxiPlate: null,
+        status: "RECRUITING",
+        members: [
+          {
+            userId: input.host.userId,
+            nickname: input.host.nickname,
+            role: "HOST",
+            trustScore: input.host.trustScore ?? 37,
+            joinedAt: now,
+          },
+        ],
+        messages: [],
+        reviews: [],
+        reports: [],
+        settlement: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      state.rooms.set(id, room);
+      state.userActiveLocks!.set(input.host.userId, id);
+      return cloneRoom(room);
+    });
   }
 
   async joinRoomAtomic(
     roomId: string,
     input: JoinRoomInput
   ): Promise<JoinRoomResult> {
-    return this.withRoomLock(roomId, async () => {
-      await Promise.resolve();
+    return this.withUserLock(input.userId, async () => {
+      return this.withRoomLock(roomId, async () => {
+        await Promise.resolve();
+        this.expireStaleRooms();
 
-      const state = this.ensureSeeded();
-      const room = state.rooms.get(roomId);
-      if (!room) {
-        throw new RoomDomainError(
-          "ROOM_NOT_FOUND",
-          "존재하지 않는 동승 방입니다.",
-          404
-        );
-      }
+        const state = this.ensureSeeded();
+        const room = state.rooms.get(roomId);
+        if (!room) {
+          throw new RoomDomainError(
+            "ROOM_NOT_FOUND",
+            "존재하지 않는 동승 방입니다.",
+            404
+          );
+        }
 
-      if (room.members.some((m) => m.userId === input.userId)) {
-        throw new RoomDomainError(
-          "ALREADY_JOINED",
-          "이미 해당 택시팟에 참여 중입니다.",
-          409
-        );
-      }
+        if (room.members.some((m) => m.userId === input.userId)) {
+          throw new RoomDomainError(
+            "ALREADY_JOINED",
+            "이미 해당 택시팟에 참여 중입니다.",
+            409
+          );
+        }
 
-      this.ensureNoActiveRoom(input.userId, roomId);
+        const existingLockRoom = state.userActiveLocks!.get(input.userId);
+        if (existingLockRoom && existingLockRoom !== roomId) {
+          throw new RoomDomainError(
+            "ALREADY_IN_ACTIVE_ROOM",
+            "이미 다른 동승팟에 참여 중입니다. 기존 동승팟에서 탈퇴한 후 이용해 주세요.",
+            409
+          );
+        }
 
-      if (room.status !== "RECRUITING") {
-        throw new RoomDomainError(
-          room.currentCount >= room.maxCapacity
-            ? "ROOM_FULL"
-            : "ROOM_NOT_RECRUITING",
-          room.currentCount >= room.maxCapacity
-            ? `정원(${room.maxCapacity}명)이 마감되어 참여할 수 없습니다.`
-            : "이미 모집이 마감되어 정산이 진행 중인 방입니다.",
-          409
-        );
-      }
+        this.ensureNoActiveRoom(input.userId, roomId);
 
-      if (room.currentCount >= room.maxCapacity) {
-        throw new RoomDomainError(
-          "ROOM_FULL",
-          `정원(${room.maxCapacity}명)이 마감되어 참여할 수 없습니다.`,
-          409
-        );
-      }
+        if (room.status !== "RECRUITING") {
+          throw new RoomDomainError(
+            room.currentCount >= room.maxCapacity
+              ? "ROOM_FULL"
+              : "ROOM_NOT_RECRUITING",
+            room.currentCount >= room.maxCapacity
+              ? `정원(${room.maxCapacity}명)이 마감되어 참여할 수 없습니다.`
+              : "이미 모집이 마감되어 정산이 진행 중인 방입니다.",
+            409
+          );
+        }
 
-      const now = new Date().toISOString();
-      room.members.push({
-        userId: input.userId,
-        nickname: input.nickname,
-        role: "PASSENGER",
-        trustScore: input.trustScore ?? 37,
-        joinedAt: now,
+        if (room.currentCount >= room.maxCapacity) {
+          throw new RoomDomainError(
+            "ROOM_FULL",
+            `정원(${room.maxCapacity}명)이 마감되어 참여할 수 없습니다.`,
+            409
+          );
+        }
+
+        const now = new Date().toISOString();
+        room.members.push({
+          userId: input.userId,
+          nickname: input.nickname,
+          role: "PASSENGER",
+          trustScore: input.trustScore ?? 37,
+          joinedAt: now,
+        });
+        room.currentCount = room.members.length;
+        const matched = room.currentCount >= room.maxCapacity;
+        if (matched) {
+          room.status = "MATCHED";
+        }
+        room.updatedAt = now;
+        state.userActiveLocks!.set(input.userId, roomId);
+
+        return { room: cloneRoom(room), matched };
       });
-      room.currentCount = room.members.length;
-      const matched = room.currentCount >= room.maxCapacity;
-      if (matched) {
-        room.status = "MATCHED";
-      }
-      room.updatedAt = now;
-
-      return { room: cloneRoom(room), matched };
     });
   }
 
@@ -3942,127 +4575,133 @@ export class LocalAtomicRoomRepository implements RoomRepository {
     roomId: string,
     userId: string
   ): Promise<LeaveRoomResult> {
-    return this.withRoomLock(roomId, async () => {
-      await Promise.resolve();
+    return this.withUserLock(userId, async () => {
+      return this.withRoomLock(roomId, async () => {
+        await Promise.resolve();
 
-      const state = this.ensureSeeded();
-      const room = state.rooms.get(roomId);
-      if (!room) {
-        throw new RoomDomainError(
-          "ROOM_NOT_FOUND",
-          "존재하지 않는 동승 방입니다.",
-          404
-        );
-      }
-
-      const idx = room.members.findIndex((m) => m.userId === userId);
-      if (idx === -1) {
-        throw new RoomDomainError(
-          "NOT_A_MEMBER",
-          "해당 택시팟의 참여자가 아닙니다.",
-          409
-        );
-      }
-
-      // 불변식 ③: 전원 예치 완료 또는 정산 완료 상태에서는 임의 퇴장 원천 차단 (C5/C6/C7)
-      if (
-        room.status === "COMPLETED" ||
-        (room.settlement && HARD_LOCKED_STAGES.has(room.settlement.stage))
-      ) {
-        throw new RoomDomainError(
-          "SETTLEMENT_LOCKED",
-          room.status === "COMPLETED"
-            ? "정산이 완료된 택시팟에서는 퇴장할 수 없습니다."
-            : "전원 120% 예치가 완료되어 임의로 나갈 수 없습니다. 탑승 전 합의 취소는 방장의 「운행 취소 · 전원 환불」을 이용해 주세요.",
-          409
-        );
-      }
-
-      const now = new Date().toISOString();
-      const leavingMember = room.members[idx]!;
-      const wasHost = room.hostId === userId;
-      let refundedCount = 0;
-      let refundedAmount = 0;
-
-      // 불변식 ③: 예치 진행 중 이탈 시 HELD 원장 전원 100% 자동 환불 롤백 (C2/C3/C4)
-      const heldBefore = getHeldDeposits(room.settlement?.deposits ?? []);
-      if (heldBefore.length > 0 && room.settlement) {
-        const rollback = refundAllHeldDeposits(
-          room.settlement.deposits,
-          `${leavingMember.nickname}님 퇴장 · 인원 변경으로 100% 자동 환불`,
-          now
-        );
-        refundedCount = rollback.refundedCount;
-        refundedAmount = rollback.refundedAmount;
-
-        const notice = `${leavingMember.nickname}님 퇴장으로 인원이 변경되어 기존 예치금 ${refundedCount}건(총 ${refundedAmount.toLocaleString("ko-KR")}원)이 100% 자동 환불되었습니다.`;
-        room.messages.push(createSystemMessage(notice, now));
-        if (room.messages.length > 50) {
-          room.messages.splice(0, room.messages.length - 50);
+        const state = this.ensureSeeded();
+        const room = state.rooms.get(roomId);
+        if (!room) {
+          throw new RoomDomainError(
+            "ROOM_NOT_FOUND",
+            "존재하지 않는 동승 방입니다.",
+            404
+          );
         }
 
-        room.settlement = {
-          ...room.settlement,
-          stage: "IDLE",
-          lockedMemberCount: 0,
-          requiredPayerIds: [],
-          paidUserIds: [],
-          deposits: rollback.nextDeposits,
-          collectedEscrowAmount: 0,
-          virtualCardLast4: null,
-          lastEventNotice: notice,
-          updatedAt: now,
+        const idx = room.members.findIndex((m) => m.userId === userId);
+        if (idx === -1) {
+          throw new RoomDomainError(
+            "NOT_A_MEMBER",
+            "해당 택시팟의 참여자가 아닙니다.",
+            409
+          );
+        }
+
+        // 불변식 ③: 전원 예치 완료 또는 정산 완료 상태에서는 임의 퇴장 원천 차단 (C5/C6/C7)
+        if (
+          room.status === "COMPLETED" ||
+          (room.settlement && HARD_LOCKED_STAGES.has(room.settlement.stage))
+        ) {
+          throw new RoomDomainError(
+            "SETTLEMENT_LOCKED",
+            room.status === "COMPLETED"
+              ? "정산이 완료된 택시팟에서는 퇴장할 수 없습니다."
+              : "전원 120% 예치가 완료되어 임의로 나갈 수 없습니다. 탑승 전 합의 취소는 방장의 「운행 취소 · 전원 환불」을 이용해 주세요.",
+            409
+          );
+        }
+
+        const now = new Date().toISOString();
+        const leavingMember = room.members[idx]!;
+        const wasHost = room.hostId === userId;
+        let refundedCount = 0;
+        let refundedAmount = 0;
+
+        // 불변식 ③: 예치 진행 중 이탈 시 HELD 원장 전원 100% 자동 환불 롤백 (C2/C3/C4)
+        const heldBefore = getHeldDeposits(room.settlement?.deposits ?? []);
+        if (heldBefore.length > 0 && room.settlement) {
+          const rollback = refundAllHeldDeposits(
+            room.settlement.deposits,
+            `${leavingMember.nickname}님 퇴장 · 인원 변경으로 100% 자동 환불`,
+            now
+          );
+          refundedCount = rollback.refundedCount;
+          refundedAmount = rollback.refundedAmount;
+
+          const notice = `${leavingMember.nickname}님 퇴장으로 인원이 변경되어 기존 예치금 ${refundedCount}건(총 ${refundedAmount.toLocaleString("ko-KR")}원)이 100% 자동 환불되었습니다.`;
+          room.messages.push(createSystemMessage(notice, now));
+          if (room.messages.length > 50) {
+            room.messages.splice(0, room.messages.length - 50);
+          }
+
+          room.settlement = {
+            ...room.settlement,
+            stage: "IDLE",
+            lockedMemberCount: 0,
+            requiredPayerIds: [],
+            paidUserIds: [],
+            deposits: rollback.nextDeposits,
+            collectedEscrowAmount: 0,
+            virtualCardLast4: null,
+            lastEventNotice: notice,
+            updatedAt: now,
+          };
+        } else if (room.settlement && room.settlement.stage === "IDLE") {
+          room.settlement =
+            room.settlement.deposits.length > 0
+              ? {
+                  ...room.settlement,
+                  lockedMemberCount: 0,
+                  requiredPayerIds: [],
+                  paidUserIds: [],
+                  collectedEscrowAmount: 0,
+                  updatedAt: now,
+                }
+              : null;
+        }
+
+        room.members.splice(idx, 1);
+        room.cancelVotes = room.cancelVotes.filter((id) => id !== userId);
+        room.currentCount = room.members.length;
+        room.updatedAt = now;
+
+        if (state.userActiveLocks?.get(userId) === roomId) {
+          state.userActiveLocks.delete(userId);
+        }
+
+        let promotedHostId: string | null = null;
+        let cancelled = false;
+
+        if (room.members.length === 0) {
+          room.status = "CANCELLED";
+          room.recruitExpiresAt = null;
+          room.boardingConfirmedAt = null;
+          room.cancelVotes = [];
+          room.cancelledReason =
+            "참여자 전원 퇴장으로 택시팟이 자동 종료되었습니다.";
+          const arch = computeArchiveExpiresAt("CANCELLED");
+          room.archiveExpiresAt = arch ? arch.toISOString() : null;
+          cancelled = true;
+        } else {
+          if (wasHost && room.members[0]) {
+            room.members[0].role = "HOST";
+            room.hostId = room.members[0].userId;
+            promotedHostId = room.hostId;
+          }
+          if (room.status === "MATCHED") {
+            room.status = "RECRUITING";
+          }
+        }
+
+        return {
+          room: cloneRoom(room),
+          promotedHostId,
+          cancelled,
+          refundedCount,
+          refundedAmount,
         };
-      } else if (room.settlement && room.settlement.stage === "IDLE") {
-        room.settlement =
-          room.settlement.deposits.length > 0
-            ? {
-                ...room.settlement,
-                lockedMemberCount: 0,
-                requiredPayerIds: [],
-                paidUserIds: [],
-                collectedEscrowAmount: 0,
-                updatedAt: now,
-              }
-            : null;
-      }
-
-      room.members.splice(idx, 1);
-      room.cancelVotes = room.cancelVotes.filter((id) => id !== userId);
-      room.currentCount = room.members.length;
-      room.updatedAt = now;
-
-      let promotedHostId: string | null = null;
-      let cancelled = false;
-
-      if (room.members.length === 0) {
-        room.status = "CANCELLED";
-        room.recruitExpiresAt = null;
-        room.boardingConfirmedAt = null;
-        room.cancelVotes = [];
-        room.cancelledReason =
-          "참여자 전원 퇴장으로 택시팟이 자동 종료되었습니다.";
-        const arch = computeArchiveExpiresAt("CANCELLED");
-        room.archiveExpiresAt = arch ? arch.toISOString() : null;
-        cancelled = true;
-      } else {
-        if (wasHost && room.members[0]) {
-          room.members[0].role = "HOST";
-          room.hostId = room.members[0].userId;
-          promotedHostId = room.hostId;
-        }
-        if (room.status === "MATCHED") {
-          room.status = "RECRUITING";
-        }
-      }
-
-      return {
-        room: cloneRoom(room),
-        promotedHostId,
-        cancelled,
-        refundedCount,
-        refundedAmount,
-      };
+      });
     });
   }
 
@@ -4367,6 +5006,14 @@ export class LocalAtomicRoomRepository implements RoomRepository {
       }
       room.updatedAt = new Date(nowMs ?? Date.now()).toISOString();
 
+      if (nextStatus === "COMPLETED" || nextStatus === "CANCELLED") {
+        this.releaseRoomMemberLocksLocal(roomId);
+      } else if (input.action === "reset_demo") {
+        for (const member of room.members) {
+          state.userActiveLocks?.set(member.userId, roomId);
+        }
+      }
+
       return cloneRoom(room);
     });
   }
@@ -4443,7 +5090,31 @@ export class LocalAtomicRoomRepository implements RoomRepository {
         );
       }
 
-      const now = new Date().toISOString();
+      const nowDate = new Date();
+      const nowMs = nowDate.getTime();
+      const now = nowDate.toISOString();
+      const todayKey = getKstDateString(nowMs);
+      const pairKey = `${input.reviewerId}::${input.targetUserId}`;
+
+      let awardTrustPoint = true;
+      if (!isDemoModeAllowed()) {
+        const dailyMeta = state.dailyReviewMeta!.get(input.targetUserId);
+        if (
+          dailyMeta?.date === todayKey &&
+          dailyMeta.count >= DAILY_REVIEW_CAP
+        ) {
+          awardTrustPoint = false;
+        }
+        const lastPairMs = state.pairReviewLog!.get(pairKey);
+        if (
+          awardTrustPoint &&
+          lastPairMs !== undefined &&
+          nowMs - lastPairMs < REVIEW_PAIR_COOLDOWN_MS
+        ) {
+          awardTrustPoint = false;
+        }
+      }
+
       const review: RoomReviewDTO = {
         id: `rev-${crypto.randomBytes(5).toString("hex")}`,
         reviewerId: input.reviewerId,
@@ -4453,13 +5124,256 @@ export class LocalAtomicRoomRepository implements RoomRepository {
       };
 
       room.reviews.push(review);
-      targetMember.trustScore = Math.min(100, targetMember.trustScore + 1);
+      if (awardTrustPoint) {
+        targetMember.trustScore = Math.min(100, targetMember.trustScore + 1);
+      }
       room.updatedAt = now;
 
-      const targetTrustBonus = this.bumpUserTrustBonus(input.targetUserId);
+      let targetTrustBonus: number;
+      if (awardTrustPoint) {
+        targetTrustBonus = this.adjustUserTrustBonus(input.targetUserId, 1);
+        const prevDaily = state.dailyReviewMeta!.get(input.targetUserId);
+        const nextCount =
+          prevDaily?.date === todayKey ? prevDaily.count + 1 : 1;
+        state.dailyReviewMeta!.set(input.targetUserId, {
+          date: todayKey,
+          count: nextCount,
+        });
+        state.pairReviewLog!.set(pairKey, nowMs);
+      } else {
+        targetTrustBonus = await this.getUserTrustBonus(input.targetUserId);
+      }
 
       return { room: cloneRoom(room), review, targetTrustBonus };
     });
+  }
+
+  async addReportAtomic(
+    roomId: string,
+    input: CreateReportInput
+  ): Promise<{
+    room: RoomDTO;
+    report: RoomReportDTO;
+    penaltyApplied: boolean;
+    targetTrustBonus: number;
+  }> {
+    return this.withRoomLock(roomId, async () => {
+      await Promise.resolve();
+      if (input.reporterId === input.targetUserId) {
+        throw new RoomDomainError(
+          "VALIDATION_ERROR",
+          "자기 자신은 신고할 수 없습니다.",
+          400
+        );
+      }
+
+      const state = this.ensureSeeded();
+      const room = state.rooms.get(roomId);
+      if (!room) {
+        throw new RoomDomainError(
+          "ROOM_NOT_FOUND",
+          "존재하지 않는 동승 방입니다.",
+          404
+        );
+      }
+      if (room.status === "RECRUITING") {
+        throw new RoomDomainError(
+          "ROOM_NOT_RECRUITING",
+          "인원 확정 이후 또는 종료된 택시팟에서만 비매너 신고를 접수할 수 있습니다.",
+          409
+        );
+      }
+      if (!room.members.some((m) => m.userId === input.reporterId)) {
+        throw new RoomDomainError(
+          "NOT_A_MEMBER",
+          "택시팟 참여자만 신고할 수 있습니다.",
+          403
+        );
+      }
+      const targetMember = room.members.find(
+        (m) => m.userId === input.targetUserId
+      );
+      if (!targetMember) {
+        throw new RoomDomainError(
+          "ROOM_NOT_FOUND",
+          "신고 대상 참여자를 찾을 수 없습니다.",
+          404
+        );
+      }
+      if (
+        (room.reports ?? []).some(
+          (r) =>
+            r.reporterId === input.reporterId &&
+            r.targetUserId === input.targetUserId
+        )
+      ) {
+        throw new RoomDomainError(
+          "ALREADY_REPORTED",
+          "이미 해당 학우에 대한 신고가 접수되었습니다.",
+          409
+        );
+      }
+
+      const targetReportsBefore = (room.reports ?? []).filter(
+        (r) => r.targetUserId === input.targetUserId
+      );
+      const alreadyPenalized = targetReportsBefore.some(
+        (r) => r.penaltyApplied
+      );
+      const isTwoPersonHostTimeout =
+        room.members.length === 2 &&
+        input.targetUserId === room.hostId &&
+        Boolean(
+          room.cancelledReason?.includes("미응답") ||
+            room.cancelledReason?.includes("기한")
+        );
+      const meetsThreshold =
+        targetReportsBefore.length + 1 >= 2 || isTwoPersonHostTimeout;
+      const penaltyApplied = !alreadyPenalized && meetsThreshold;
+
+      const now = new Date().toISOString();
+      const report: RoomReportDTO = {
+        id: `rep-${crypto.randomBytes(5).toString("hex")}`,
+        reporterId: input.reporterId,
+        targetUserId: input.targetUserId,
+        tag: input.tag,
+        penaltyApplied,
+        createdAt: now,
+      };
+      if (!room.reports) room.reports = [];
+      room.reports.push(report);
+      if (penaltyApplied) {
+        targetMember.trustScore = Math.max(0, targetMember.trustScore - 2);
+      }
+      room.updatedAt = now;
+
+      const targetTrustBonus = penaltyApplied
+        ? this.adjustUserTrustBonus(input.targetUserId, -2)
+        : await this.getUserTrustBonus(input.targetUserId);
+
+      return {
+        room: cloneRoom(room),
+        report,
+        penaltyApplied,
+        targetTrustBonus,
+      };
+    });
+  }
+
+  async fillDemoSeatsAtomic(
+    roomId: string,
+    input: DemoFillCandidatesInput
+  ): Promise<RoomDTO> {
+    if (!isDemoModeAllowed()) {
+      throw new RoomDomainError(
+        "FORBIDDEN",
+        "프로덕션 모드에서는 시연 도우미를 사용할 수 없습니다.",
+        403
+      );
+    }
+
+    let currentRoom = await this.getRoomById(roomId);
+    if (!currentRoom) {
+      throw new RoomDomainError(
+        "ROOM_NOT_FOUND",
+        "존재하지 않는 동승 방입니다.",
+        404
+      );
+    }
+    if (currentRoom.hostId !== input.userId) {
+      throw new RoomDomainError(
+        "FORBIDDEN",
+        "시연용 동승자 채우기는 방장만 실행할 수 있습니다.",
+        403
+      );
+    }
+
+    for (const candidate of input.candidates) {
+      if (
+        currentRoom.status !== "RECRUITING" ||
+        currentRoom.currentCount >= currentRoom.maxCapacity
+      ) {
+        break;
+      }
+      try {
+        const res = await this.joinRoomAtomic(roomId, candidate);
+        currentRoom = res.room;
+      } catch (err) {
+        if (
+          err instanceof RoomDomainError &&
+          (err.code === "ALREADY_IN_ACTIVE_ROOM" ||
+            err.code === "ALREADY_JOINED")
+        ) {
+          const fallbackId = `sim_${candidate.userId.replace("erica_", "")}_${roomId.slice(-4)}`;
+          const fallbackNick = `${candidate.nickname.split("(")[0]}·시연`;
+          const res = await this.joinRoomAtomic(roomId, {
+            userId: fallbackId,
+            nickname: fallbackNick,
+            trustScore: candidate.trustScore ?? 40,
+          });
+          currentRoom = res.room;
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    return currentRoom;
+  }
+
+  async getUserProfileMeta(userId: string): Promise<UserProfileMetaDTO> {
+    const state = this.ensureSeeded();
+    const meta = state.profileMeta!.get(userId);
+    const changedAtMs = meta?.nicknameChangedAt
+      ? new Date(meta.nicknameChangedAt).getTime()
+      : null;
+    const withinCooldown =
+      changedAtMs !== null && Date.now() - changedAtMs < NICKNAME_COOLDOWN_MS;
+    return {
+      userId,
+      nickname: meta?.nickname ?? null,
+      nicknameChangedAt: withinCooldown ? meta?.nicknameChangedAt ?? null : null,
+      canChangeNickname: !withinCooldown,
+      bonus: await this.getUserTrustBonus(userId),
+    };
+  }
+
+  async updateUserProfileAtomic(
+    input: UpdateProfileInput
+  ): Promise<UserProfileMetaDTO> {
+    const state = this.ensureSeeded();
+    const existing = state.profileMeta!.get(input.userId);
+    const currentServerNick =
+      existing?.nickname ?? input.previousNickname ?? null;
+    const isNicknameChanging =
+      currentServerNick !== null && input.nickname !== currentServerNick;
+
+    if (isNicknameChanging) {
+      this.ensureNoActiveRoom(input.userId);
+      const changedAtMs = existing?.nicknameChangedAt
+        ? new Date(existing.nicknameChangedAt).getTime()
+        : null;
+      if (
+        changedAtMs !== null &&
+        Date.now() - changedAtMs < NICKNAME_COOLDOWN_MS
+      ) {
+        throw new RoomDomainError(
+          "FORBIDDEN",
+          "신뢰도 보호를 위해 닉네임은 30일에 1회만 변경할 수 있습니다.",
+          403
+        );
+      }
+    }
+
+    const nextChangedAt = isNicknameChanging
+      ? new Date().toISOString()
+      : existing?.nicknameChangedAt ?? null;
+    state.profileMeta!.set(input.userId, {
+      nickname: input.nickname,
+      nicknameChangedAt: nextChangedAt,
+    });
+
+    return this.getUserProfileMeta(input.userId);
   }
 }
 

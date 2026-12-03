@@ -19,6 +19,7 @@ import { useToast } from "@/components/ui/ToastProvider";
 import { ERICA_LANDMARKS } from "@/lib/mobility";
 import type { RoomDTO, RoomDirection } from "@/lib/rooms/types";
 import { getKstClock } from "@/lib/shuttle";
+import { buildAuthJsonHeaders } from "@/lib/sessionClient";
 import { cn } from "@/lib/cn";
 import {
   isDepartureTooFarInPast,
@@ -147,9 +148,10 @@ export function CreateRoomModal({
     setSubmitting(true);
 
     try {
+      const headers = await buildAuthJsonHeaders(user.userId);
       const response = await fetch("/api/rooms", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({
           direction,
           origin,

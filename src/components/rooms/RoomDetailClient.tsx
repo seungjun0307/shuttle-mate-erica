@@ -35,6 +35,7 @@ import {
   DEMO_PERSONAS,
   useUserSession,
 } from "@/components/auth/UserSessionProvider";
+import { MemberReportButtons } from "@/components/rooms/MemberReportButtons";
 import { SettlementFlowCard } from "@/components/settlement/SettlementFlowCard";
 import { BentoCard } from "@/components/ui/BentoCard";
 import { Skeleton } from "@/components/ui/Skeleton";
@@ -49,6 +50,7 @@ import {
   resolveLandmark,
 } from "@/lib/mobility";
 import type { RoomDTO } from "@/lib/rooms/types";
+import { buildAuthJsonHeaders } from "@/lib/sessionClient";
 import { getKstClock } from "@/lib/shuttle";
 import { cn } from "@/lib/cn";
 import { isTomorrowInKst } from "@/lib/rooms/time";
@@ -194,11 +196,12 @@ export function RoomDetailClient({ roomId }: RoomDetailClientProps) {
     if (joining) return;
     setJoining(true);
     try {
+      const headers = await buildAuthJsonHeaders(user.userId);
       const response = await fetch(
         `/api/rooms/${encodeURIComponent(room.id)}/join`,
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers,
           body: JSON.stringify({
             userId: user.userId,
             nickname: user.nickname,
@@ -247,62 +250,44 @@ export function RoomDetailClient({ roomId }: RoomDetailClientProps) {
     if (candidates.length === 0) return;
 
     setFillingDemoSeats(true);
-    let latestRoom: RoomDTO = room;
-    let joinedCount = 0;
+    const countBefore = room.currentCount;
 
     try {
-      for (const candidate of candidates) {
-        const tryJoinCandidate = async (
-          userId: string,
-          nickname: string,
-          trustScore: number
-        ) => {
-          const response = await fetch(
-            `/api/rooms/${encodeURIComponent(room.id)}/join`,
-            {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ userId, nickname, trustScore }),
-            }
-          );
-          const payload = (await response.json().catch(() => null)) as {
-            ok?: boolean;
-            code?: string;
-            room?: RoomDTO;
-            message?: string;
-          } | null;
-          return { response, payload };
-        };
+      const headers = await buildAuthJsonHeaders(user.userId);
+      const response = await fetch(
+        `/api/rooms/${encodeURIComponent(room.id)}/demo-fill`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            userId: user.userId,
+            candidates: candidates.map((c) => ({
+              userId: c.userId,
+              nickname: c.nickname,
+              trustScore: c.trustScore,
+            })),
+          }),
+        }
+      );
 
-        let { response, payload } = await tryJoinCandidate(
-          candidate.userId,
-          candidate.nickname,
-          candidate.trustScore
+      const payload = (await response.json().catch(() => null)) as {
+        ok?: boolean;
+        room?: RoomDTO;
+        message?: string;
+      } | null;
+
+      if (!response.ok || !payload?.ok || !payload.room) {
+        showToast(
+          payload?.message ?? "시연용 동승자 합류 중 오류가 발생했습니다.",
+          "warning"
         );
-
-        // 고정 시연 계정이 다른 방에 참여 중(409)이면 방 전용 가상 학우로 자동 폴백해 시연이 막히지 않도록 함
-        if (!response.ok && payload?.code === "ALREADY_IN_ACTIVE_ROOM") {
-          const fallbackId = `sim_${candidate.userId.replace("erica_", "")}_${room.id.slice(-4)}`;
-          const fallbackNick = `${candidate.nickname.split("(")[0]}·시연`;
-          ({ response, payload } = await tryJoinCandidate(
-            fallbackId,
-            fallbackNick,
-            candidate.trustScore
-          ));
-        }
-
-        if (!response.ok || !payload?.ok || !payload.room) {
-          showToast(
-            payload?.message ?? "시연용 동승자 합류 중 오류가 발생했습니다.",
-            "warning"
-          );
-          break;
-        }
-
-        latestRoom = payload.room;
-        joinedCount += 1;
-        setRoom(latestRoom);
+        void refresh();
+        return;
       }
+
+      const latestRoom = payload.room;
+      const joinedCount = Math.max(0, latestRoom.currentCount - countBefore);
+      setRoom(latestRoom);
 
       if (joinedCount > 0) {
         showToast(
@@ -324,11 +309,12 @@ export function RoomDetailClient({ roomId }: RoomDetailClientProps) {
     if (leaving) return;
     setLeaving(true);
     try {
+      const headers = await buildAuthJsonHeaders(user.userId);
       const response = await fetch(
         `/api/rooms/${encodeURIComponent(room.id)}/leave`,
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers,
           body: JSON.stringify({ userId: user.userId }),
         }
       );
@@ -380,11 +366,12 @@ export function RoomDetailClient({ roomId }: RoomDetailClientProps) {
     if (lifecycleBusy) return;
     setLifecycleBusy(action);
     try {
+      const headers = await buildAuthJsonHeaders(user.userId);
       const response = await fetch(
         `/api/rooms/${encodeURIComponent(room.id)}/settlement`,
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers,
           body: JSON.stringify({ action, userId: user.userId }),
         }
       );
@@ -475,11 +462,12 @@ export function RoomDetailClient({ roomId }: RoomDetailClientProps) {
     setSendingChat(true);
 
     try {
+      const headers = await buildAuthJsonHeaders(user.userId);
       const response = await fetch(
         `/api/rooms/${encodeURIComponent(room.id)}/messages`,
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers,
           body: JSON.stringify({
             userId: user.userId,
             nickname: user.nickname,
@@ -520,11 +508,12 @@ export function RoomDetailClient({ roomId }: RoomDetailClientProps) {
     setSavingPlate(true);
 
     try {
+      const headers = await buildAuthJsonHeaders(user.userId);
       const response = await fetch(
         `/api/rooms/${encodeURIComponent(room.id)}`,
         {
           method: "PATCH",
-          headers: { "Content-Type": "application/json" },
+          headers,
           body: JSON.stringify({
             userId: user.userId,
             taxiPlate: trimmed,
@@ -563,11 +552,12 @@ export function RoomDetailClient({ roomId }: RoomDetailClientProps) {
     if (savingNotice) return;
     setSavingNotice(true);
     try {
+      const headers = await buildAuthJsonHeaders(user.userId);
       const response = await fetch(
         `/api/rooms/${encodeURIComponent(room.id)}`,
         {
           method: "PATCH",
-          headers: { "Content-Type": "application/json" },
+          headers,
           body: JSON.stringify({
             userId: user.userId,
             pinnedNotice: noticeInput.trim(),
@@ -885,24 +875,65 @@ export function RoomDetailClient({ roomId }: RoomDetailClientProps) {
             )}
 
             {isCancelled && (
-              <div className="flex w-full flex-col gap-3 rounded-2xl border border-sand-300 bg-sand-50 p-4 sm:flex-row sm:items-center sm:justify-between">
-                <div>
-                  <p className="text-xs font-bold text-ink-900">
-                    종료 · 해산된 택시팟입니다
-                  </p>
-                  <p className="mt-0.5 text-[11px] text-ink-600">
-                    {room.cancelledReason ??
-                      "운행이 취소되었으며 보관 중이던 예치금은 100% 환불되었습니다."}
-                  </p>
+              <div className="flex w-full flex-col gap-3 rounded-2xl border border-sand-300 bg-sand-50 p-4">
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div>
+                    <p className="text-xs font-bold text-ink-900">
+                      종료 · 해산된 택시팟입니다
+                    </p>
+                    <p className="mt-0.5 text-[11px] text-ink-600">
+                      {room.cancelledReason ??
+                        "운행이 취소되었으며 보관 중이던 예치금은 100% 환불되었습니다."}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => router.push("/")}
+                    className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-ink-900 px-4 py-2.5 text-xs font-semibold text-white transition hover:bg-ink-700"
+                  >
+                    <span>새 택시팟 찾으러 가기</span>
+                    <ArrowRight className="h-3.5 w-3.5" />
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => router.push("/")}
-                  className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-ink-900 px-4 py-2.5 text-xs font-semibold text-white transition hover:bg-ink-700"
-                >
-                  <span>새 택시팟 찾으러 가기</span>
-                  <ArrowRight className="h-3.5 w-3.5" />
-                </button>
+
+                {isMember &&
+                  room.members.filter((m) => m.userId !== user.userId).length >
+                    0 && (
+                    <div className="border-t border-sand-200/80 pt-3">
+                      <p className="mb-2 text-[11px] font-semibold text-ink-600">
+                        노쇼·무응답 등 문제가 있었다면 동승자를 신고할 수 있습니다
+                      </p>
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        {room.members
+                          .filter((m) => m.userId !== user.userId)
+                          .map((companion) => (
+                            <div
+                              key={companion.userId}
+                              className="rounded-xl border border-sand-200 bg-white px-3 py-2"
+                            >
+                              <div className="flex items-center justify-between text-xs">
+                                <span className="font-semibold text-ink-900">
+                                  {companion.nickname}
+                                  {companion.role === "HOST" ? " (방장)" : ""}
+                                </span>
+                                <span className="tnum text-[11px] text-ink-500">
+                                  신뢰 {companion.trustScore}점
+                                </span>
+                              </div>
+                              <MemberReportButtons
+                                roomId={room.id}
+                                currentUserId={user.userId}
+                                targetUserId={companion.userId}
+                                targetNickname={companion.nickname}
+                                reports={room.reports ?? []}
+                                onRoomUpdated={setRoom}
+                                compact
+                              />
+                            </div>
+                          ))}
+                      </div>
+                    </div>
+                  )}
               </div>
             )}
           </div>

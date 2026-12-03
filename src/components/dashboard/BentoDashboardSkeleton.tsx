@@ -23,6 +23,7 @@ import { BentoCard } from "@/components/ui/BentoCard";
 import { RoomCardSkeleton } from "@/components/ui/Skeleton";
 import { EmptyState, ErrorState } from "@/components/ui/StateDisplay";
 import { useToast } from "@/components/ui/ToastProvider";
+import { buildAuthJsonHeaders } from "@/lib/sessionClient";
 import { useRoomsPolling } from "@/hooks/useRoomsPolling";
 import {
   useShuttleCountdown,
@@ -115,9 +116,10 @@ export function BentoDashboardSkeleton() {
     setQuickMatching(true);
 
     try {
+      const headers = await buildAuthJsonHeaders(user.userId);
       const response = await fetch("/api/rooms/quick-match", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({
           direction,
           userId: user.userId,

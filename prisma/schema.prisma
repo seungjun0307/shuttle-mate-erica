@@ -49,12 +49,27 @@ enum ReviewTag {
   FAST_SETTLEMENT
 }
 
+enum ReportTag {
+  NO_SHOW
+  HOST_UNRESPONSIVE
+  RUDE
+}
+
 type RoomReview {
   id           String
   reviewerId   String
   targetUserId String
   tag          ReviewTag
   createdAt    DateTime
+}
+
+type RoomReport {
+  id             String
+  reporterId     String
+  targetUserId   String
+  tag            ReportTag
+  penaltyApplied Boolean   @default(false)
+  createdAt      DateTime
 }
 
 enum SettlementMode {
@@ -121,14 +136,28 @@ type RoomSettlement {
   updatedAt               DateTime
 }
 
-// 학우별 신뢰점수 누적 가산점 원장 (매너 평가 · 택시 번호판 등록 등). 기본 점수 + bonus = 실효 신뢰점수
+// 학우별 신뢰점수 누적 가산점 및 닉네임 변경 원장 (서버 진실의 원천)
 model UserTrust {
-  id        String   @id @default(auto()) @map("_id") @db.ObjectId
-  userId    String   @unique
-  bonus     Int      @default(0)
-  updatedAt DateTime @updatedAt
+  id                String    @id @default(auto()) @map("_id") @db.ObjectId
+  userId            String    @unique
+  bonus             Int       @default(0)
+  nickname          String?
+  nicknameChangedAt DateTime?
+  dailyReviewDate   String?
+  dailyReviewCount  Int       @default(0)
+  updatedAt         DateTime  @updatedAt
 
   @@map("user_trust")
+}
+
+// 1인 1활성 방 원자적 동시성 락 (TOCTOU 다중 방 동시 입장 방지)
+model UserActiveLock {
+  id         String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId     String   @unique
+  roomId     String
+  acquiredAt DateTime @default(now())
+
+  @@map("user_active_locks")
 }
 
 model Room {
@@ -155,6 +184,7 @@ model Room {
   members              RoomMember[]
   messages             RoomMessage[]
   reviews              RoomReview[]
+  reports              RoomReport[]
   settlement           RoomSettlement?
   createdAt            DateTime        @default(now())
   updatedAt            DateTime        @updatedAt

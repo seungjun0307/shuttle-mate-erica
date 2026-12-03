@@ -24,6 +24,7 @@ import { ReceiptOcrModal } from "@/components/settlement/ReceiptOcrModal";
 import { SettlementResultView } from "@/components/settlement/SettlementResultView";
 import { VirtualCardWidget } from "@/components/settlement/VirtualCardWidget";
 import type { RoomDTO } from "@/lib/rooms/types";
+import { buildAuthJsonHeaders } from "@/lib/sessionClient";
 import {
   calculatePreDeposit,
   generateMockHostPayoutAccount,
@@ -161,11 +162,14 @@ export function SettlementFlowCard({
   ) => {
     setBusyAction(actionKey);
     try {
+      const actorUserId =
+        typeof body.userId === "string" ? body.userId : currentUserId;
+      const headers = await buildAuthJsonHeaders(actorUserId);
       const response = await fetch(
         `/api/rooms/${encodeURIComponent(room.id)}/settlement`,
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers,
           body: JSON.stringify(body),
         }
       );

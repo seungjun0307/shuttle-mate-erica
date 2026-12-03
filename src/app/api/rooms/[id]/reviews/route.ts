@@ -1,5 +1,6 @@
 import { enforceRateLimit } from "@/lib/api/rateLimit";
 import { jsonError, jsonSuccess, parseJsonBody } from "@/lib/api/response";
+import { assertAuthorizedActor } from "@/lib/api/sessionAuth";
 import { getRoomRepository } from "@/lib/rooms/repository";
 import { createReviewSchema, roomIdSchema } from "@/lib/rooms/validation";
 
@@ -21,6 +22,7 @@ export async function POST(request: Request, { params }: RouteParams) {
     const roomId = roomIdSchema.parse(params.id);
     const body = await parseJsonBody(request);
     const input = createReviewSchema.parse(body);
+    assertAuthorizedActor(request, input.reviewerId);
 
     const repo = getRoomRepository();
     const result = await repo.addReviewAtomic(roomId, input);

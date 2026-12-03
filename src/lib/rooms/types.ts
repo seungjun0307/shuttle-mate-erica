@@ -5,6 +5,7 @@ export type RoomStatus = "RECRUITING" | "MATCHED" | "COMPLETED" | "CANCELLED";
 export type MemberRole = "HOST" | "PASSENGER";
 export type StorageMode = "mongodb" | "local-demo";
 export type ReviewTag = "ON_TIME" | "KIND_RIDE" | "FAST_SETTLEMENT";
+export type ReportTag = "NO_SHOW" | "HOST_UNRESPONSIVE" | "RUDE";
 
 export interface RoomMemberDTO {
   userId: string;
@@ -28,6 +29,23 @@ export interface RoomReviewDTO {
   targetUserId: string;
   tag: ReviewTag;
   createdAt: string; // ISO-8601
+}
+
+export interface RoomReportDTO {
+  id: string;
+  reporterId: string;
+  targetUserId: string;
+  tag: ReportTag;
+  penaltyApplied: boolean;
+  createdAt: string; // ISO-8601
+}
+
+export interface UserProfileMetaDTO {
+  userId: string;
+  nickname: string | null;
+  nicknameChangedAt: string | null;
+  canChangeNickname: boolean;
+  bonus: number;
 }
 
 export interface RoomDTO {
@@ -54,6 +72,7 @@ export interface RoomDTO {
   members: RoomMemberDTO[];
   messages: RoomMessageDTO[];
   reviews: RoomReviewDTO[];
+  reports: RoomReportDTO[];
   settlement: RoomSettlementDTO | null;
   createdAt: string;
   updatedAt: string;
@@ -81,6 +100,7 @@ export type RoomErrorCode =
   | "ALREADY_IN_ACTIVE_ROOM"
   | "ALREADY_PAID"
   | "ALREADY_REVIEWED"
+  | "ALREADY_REPORTED"
   | "SETTLEMENT_LOCKED"
   | "NOT_A_MEMBER"
   | "FORBIDDEN"

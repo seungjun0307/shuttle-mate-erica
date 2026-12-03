@@ -1,5 +1,6 @@
 import { enforceRateLimit } from "@/lib/api/rateLimit";
 import { jsonError, jsonSuccess, parseJsonBody } from "@/lib/api/response";
+import { assertAuthorizedActor } from "@/lib/api/sessionAuth";
 import { getRoomRepository } from "@/lib/rooms/repository";
 import { RoomDomainError } from "@/lib/rooms/types";
 import {
@@ -46,6 +47,7 @@ export async function POST(request: Request) {
     enforceRateLimit(request, { bucket: "rooms-create", limit: 30, windowMs: 60_000 });
     const body = await parseJsonBody(request);
     const input = createRoomSchema.parse(body);
+    assertAuthorizedActor(request, input.host.userId);
 
     const scheduled = resolveScheduledDepartureAt(input.departureTime);
     if (isDepartureTooFarInPast(scheduled)) {

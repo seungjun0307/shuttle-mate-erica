@@ -1,5 +1,6 @@
 import { enforceRateLimit } from "@/lib/api/rateLimit";
 import { jsonError, jsonSuccess, parseJsonBody } from "@/lib/api/response";
+import { assertAuthorizedActor } from "@/lib/api/sessionAuth";
 import { getRoomRepository } from "@/lib/rooms/repository";
 import { RoomDomainError } from "@/lib/rooms/types";
 import {
@@ -45,6 +46,7 @@ export async function PATCH(request: Request, { params }: RouteParams) {
     const roomId = roomIdSchema.parse(params.id);
     const body = await parseJsonBody(request);
     const input = updateRoomPatchSchema.parse(body);
+    assertAuthorizedActor(request, input.userId);
 
     const repo = getRoomRepository();
     const result = await repo.updateRoomPatchAtomic(roomId, input);

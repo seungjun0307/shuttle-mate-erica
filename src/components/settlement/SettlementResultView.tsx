@@ -15,7 +15,9 @@ import {
   Sparkles,
   ThumbsUp,
 } from "lucide-react";
+import { MemberReportButtons } from "@/components/rooms/MemberReportButtons";
 import { useToast } from "@/components/ui/ToastProvider";
+import { buildAuthJsonHeaders } from "@/lib/sessionClient";
 import type { ReviewTag, RoomDTO } from "@/lib/rooms/types";
 import type { RoomSettlementDTO } from "@/lib/settlement";
 import { getKstClock } from "@/lib/shuttle";
@@ -100,11 +102,12 @@ export function SettlementResultView({
     setSubmittingTargetId(targetUserId);
 
     try {
+      const headers = await buildAuthJsonHeaders(currentUserId);
       const response = await fetch(
         `/api/rooms/${encodeURIComponent(room.id)}/reviews`,
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers,
           body: JSON.stringify({
             reviewerId: currentUserId,
             targetUserId,
@@ -654,6 +657,15 @@ export function SettlementResultView({
                       ))}
                     </div>
                   )}
+
+                  <MemberReportButtons
+                    roomId={room.id}
+                    currentUserId={currentUserId}
+                    targetUserId={companion.userId}
+                    targetNickname={companion.nickname}
+                    reports={room.reports ?? []}
+                    onRoomUpdated={onRoomUpdated}
+                  />
                 </div>
               );
             })}

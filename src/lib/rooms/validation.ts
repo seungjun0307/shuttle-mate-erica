@@ -208,6 +208,12 @@ export const reviewTagSchema = z.enum([
   "FAST_SETTLEMENT",
 ]);
 
+export const reportTagSchema = z.enum([
+  "NO_SHOW",
+  "HOST_UNRESPONSIVE",
+  "RUDE",
+]);
+
 export const createReviewSchema = z
   .object({
     reviewerId: userIdSchema,
@@ -219,6 +225,44 @@ export const createReviewSchema = z
     message: "자기 자신에게는 매너 평가를 남길 수 없습니다.",
     path: ["targetUserId"],
   });
+
+export const createReportSchema = z
+  .object({
+    reporterId: userIdSchema,
+    targetUserId: userIdSchema,
+    tag: reportTagSchema,
+  })
+  .strict()
+  .refine((data) => data.reporterId !== data.targetUserId, {
+    message: "자기 자신은 신고할 수 없습니다.",
+    path: ["targetUserId"],
+  });
+
+export const updateProfileSchema = z
+  .object({
+    userId: userIdSchema,
+    nickname: nicknameSchema,
+    previousNickname: nicknameSchema.optional(),
+  })
+  .strict();
+
+export const demoFillCandidatesSchema = z
+  .object({
+    userId: userIdSchema,
+    candidates: z
+      .array(
+        z
+          .object({
+            userId: userIdSchema,
+            nickname: nicknameSchema,
+            trustScore: trustScoreSchema.optional(),
+          })
+          .strict()
+      )
+      .min(1)
+      .max(3),
+  })
+  .strict();
 
 export const settlementActionSchema = z.discriminatedUnion("action", [
   z
@@ -323,5 +367,8 @@ export type CreateMessageInput = z.infer<typeof createMessageSchema>;
 export type UpdateTaxiPlateInput = z.infer<typeof updateTaxiPlateSchema>;
 export type UpdateRoomPatchInput = z.infer<typeof updateRoomPatchSchema>;
 export type CreateReviewInput = z.infer<typeof createReviewSchema>;
+export type CreateReportInput = z.infer<typeof createReportSchema>;
+export type UpdateProfileInput = z.infer<typeof updateProfileSchema>;
+export type DemoFillCandidatesInput = z.infer<typeof demoFillCandidatesSchema>;
 export type SettlementActionInput = z.infer<typeof settlementActionSchema>;
 export type ListRoomsQuery = z.infer<typeof listRoomsQuerySchema>;

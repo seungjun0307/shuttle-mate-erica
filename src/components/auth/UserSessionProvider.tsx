@@ -9,7 +9,9 @@ import {
   type ReactNode,
 } from "react";
 import { isHanyangEmail, maskEmail } from "@/lib/privacy";
+import { buildAuthJsonHeaders, ensureSessionToken } from "@/lib/sessionClient";
 import { computeEffectiveTrust, fetchUserTrustBonus } from "@/lib/trust";
+import type { UserProfileMetaDTO } from "@/lib/rooms/types";
 
 export interface UserSessionProfile {
   userId: string;
@@ -30,7 +32,7 @@ interface UserSessionContextValue {
   updateProfile: (params: {
     nickname: string;
     email?: string;
-  }) => { ok: boolean; error?: string };
+  }) => Promise<{ ok: boolean; error?: string }>;
   switchDemoPersona: (persona: {
     userId: string;
     nickname: string;
@@ -237,10 +239,63 @@ export function UserSessionProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!ready) return;
     setNicknameChangedAt(getNicknameChangedAt(user.userId));
+    void ensureSessionToken(user.userId);
+
+    const controller = new AbortController();
+    void fetch(`/api/profile?userId=${encodeURIComponent(user.userId)}`, {
+      cache: "no-store",
+      signal: controller.signal,
+    })
+      .then(async (res) => {
+        if (!res.ok) return null;
+        const payload = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          profile?: UserProfileMetaDTO;
+        } | null;
+        return payload?.ok ? payload.profile ?? null : null;
+      })
+      .then((profile) => {
+        if (!profile || controller.signal.aborted) return;
+        if (profile.nicknameChangedAt) {
+          recordNicknameChangedAt(user.userId, profile.nicknameChangedAt);
+          setNicknameChangedAt(profile.nicknameChangedAt);
+        }
+        setUser((prev) => {
+          if (prev.userId !== user.userId) return prev;
+          const nextNickname =
+            profile.nickname && profile.nickname.trim().length >= 2
+              ? profile.nickname
+              : prev.nickname;
+          const nextTrust = computeEffectiveTrust(
+            prev.baseTrustScore,
+            profile.bonus
+          );
+          if (prev.nickname === nextNickname && prev.trustScore === nextTrust) {
+            return prev;
+          }
+          const next = {
+            ...prev,
+            nickname: nextNickname,
+            trustScore: nextTrust,
+          };
+          try {
+            window.sessionStorage.setItem(
+              SESSION_STORAGE_KEY,
+              JSON.stringify(next)
+            );
+          } catch {
+            // 무시
+          }
+          return next;
+        });
+      })
+      .catch(() => {});
+
+    return () => controller.abort();
   }, [ready, user.userId]);
 
   const updateProfile = useCallback(
-    ({ nickname, email }: { nickname: string; email?: string }) => {
+    async ({ nickname, email }: { nickname: string; email?: string }) => {
       const trimmedNick = nickname.replace(/[<>]/g, "").trim();
       if (trimmedNick.length < 2 || trimmedNick.length > 16) {
         return {
@@ -271,20 +326,53 @@ export function UserSessionProvider({ children }: { children: ReactNode }) {
         nextVerified = true;
       }
 
-      if (isChangingNickname) {
-        const nowIso = new Date().toISOString();
-        recordNicknameChangedAt(user.userId, nowIso);
-        setNicknameChangedAt(nowIso);
+      try {
+        const headers = await buildAuthJsonHeaders(user.userId);
+        const response = await fetch("/api/profile", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            userId: user.userId,
+            nickname: trimmedNick,
+            previousNickname: user.nickname,
+          }),
+        });
+        const payload = (await response.json().catch(() => null)) as {
+          ok?: boolean;
+          profile?: UserProfileMetaDTO;
+          message?: string;
+        } | null;
+
+        if (!response.ok || !payload?.ok || !payload.profile) {
+          return {
+            ok: false,
+            error:
+              payload?.message ?? "프로필 저장 중 서버 검증에 실패했습니다.",
+          };
+        }
+
+        if (payload.profile.nicknameChangedAt) {
+          recordNicknameChangedAt(
+            user.userId,
+            payload.profile.nicknameChangedAt
+          );
+          setNicknameChangedAt(payload.profile.nicknameChangedAt);
+        }
+
+        persist({
+          ...user,
+          nickname: payload.profile.nickname ?? trimmedNick,
+          maskedEmail: nextMasked,
+          verified: nextVerified,
+        });
+
+        return { ok: true };
+      } catch {
+        return {
+          ok: false,
+          error: "프로필 저장 중 네트워크 오류가 발생했습니다.",
+        };
       }
-
-      persist({
-        ...user,
-        nickname: trimmedNick,
-        maskedEmail: nextMasked,
-        verified: nextVerified,
-      });
-
-      return { ok: true };
     },
     [persist, user]
   );
@@ -296,6 +384,7 @@ export function UserSessionProvider({ children }: { children: ReactNode }) {
       email: string;
       trustScore: number;
     }) => {
+      void ensureSessionToken(persona.userId);
       persist({
         userId: persona.userId,
         nickname: persona.nickname,

@@ -1,5 +1,6 @@
 import { enforceRateLimit } from "@/lib/api/rateLimit";
 import { jsonError, jsonSuccess, parseJsonBody } from "@/lib/api/response";
+import { assertAuthorizedActor } from "@/lib/api/sessionAuth";
 import { getRoomRepository } from "@/lib/rooms/repository";
 import { quickMatchSchema } from "@/lib/rooms/validation";
 
@@ -10,6 +11,7 @@ export async function POST(request: Request) {
     enforceRateLimit(request, { bucket: "rooms-quick-match", limit: 40, windowMs: 60_000 });
     const body = await parseJsonBody(request);
     const input = quickMatchSchema.parse(body);
+    assertAuthorizedActor(request, input.userId);
 
     const repo = getRoomRepository();
     const result = await repo.quickMatchAtomic(input);

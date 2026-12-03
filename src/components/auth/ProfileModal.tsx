@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState, type FormEvent } from "react";
-import { BadgeCheck, ShieldCheck, UserRound, X } from "lucide-react";
+import { BadgeCheck, Loader2, ShieldCheck, UserRound, X } from "lucide-react";
 import {
   DEMO_PERSONAS,
   useUserSession,
@@ -27,6 +27,7 @@ export function ProfileModal({ open, onClose }: ProfileModalProps) {
 
   const [nickname, setNickname] = useState(user.nickname);
   const [email, setEmail] = useState("");
+  const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [personaBonuses, setPersonaBonuses] = useState<Record<string, number>>(
     {}
@@ -79,15 +80,22 @@ export function ProfileModal({ open, onClose }: ProfileModalProps) {
 
   if (!open) return null;
 
-  const handleSubmit = (e: FormEvent) => {
+  const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    const res = updateProfile({ nickname, email });
-    if (!res.ok) {
-      setFormError(res.error ?? "프로필 저장에 실패했습니다.");
-      return;
+    if (saving) return;
+    setSaving(true);
+    setFormError(null);
+    try {
+      const res = await updateProfile({ nickname, email });
+      if (!res.ok) {
+        setFormError(res.error ?? "프로필 저장에 실패했습니다.");
+        return;
+      }
+      showToast("에리카 학우 프로필이 저장되었습니다.", "success");
+      onClose();
+    } finally {
+      setSaving(false);
     }
-    showToast("에리카 학우 프로필이 저장되었습니다.", "success");
-    onClose();
   };
 
   return (
@@ -264,16 +272,20 @@ export function ProfileModal({ open, onClose }: ProfileModalProps) {
                       )}
                     >
                       <span>신뢰 {effectiveTrust}점</span>
-                      {bonus > 0 && (
+                      {bonus !== 0 && (
                         <span
                           className={cn(
                             "rounded px-1 font-bold",
-                            user.userId === persona.userId
-                              ? "bg-emerald-400/25 text-emerald-200"
-                              : "bg-emerald-100 text-emerald-700"
+                            bonus > 0
+                              ? user.userId === persona.userId
+                                ? "bg-emerald-400/25 text-emerald-200"
+                                : "bg-emerald-100 text-emerald-700"
+                              : user.userId === persona.userId
+                                ? "bg-amber-400/25 text-amber-200"
+                                : "bg-amber-100 text-amber-800"
                           )}
                         >
-                          +{bonus}
+                          {bonus > 0 ? `+${bonus}` : bonus}
                         </span>
                       )}
                     </div>
@@ -285,9 +297,11 @@ export function ProfileModal({ open, onClose }: ProfileModalProps) {
 
           <button
             type="submit"
-            className="w-full rounded-2xl bg-ink-900 py-3 text-xs font-semibold text-white shadow-sm transition hover:bg-ink-700 active:scale-[0.98]"
+            disabled={saving}
+            className="inline-flex w-full items-center justify-center gap-1.5 rounded-2xl bg-ink-900 py-3 text-xs font-semibold text-white shadow-sm transition hover:bg-ink-700 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-60"
           >
-            프로필 저장하기
+            {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+            <span>{saving ? "서버 확인 및 저장 중..." : "프로필 저장하기"}</span>
           </button>
         </form>
       </div>
