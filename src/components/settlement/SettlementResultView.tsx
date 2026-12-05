@@ -472,7 +472,7 @@ export function SettlementResultView({
               <span>참여자별 1/N 균등 정산 내역</span>
             </h5>
             <span className="text-[10px] font-semibold text-emerald-700">
-              미입금·먹튀 0건
+              미입금·미정산 0건
             </span>
           </div>
 

@@ -11,15 +11,15 @@ export const REPORT_TAG_OPTIONS: ReadonlyArray<{
   tag: ReportTag;
   label: string;
 }> = [
-  { tag: "NO_SHOW", label: "노쇼 · 무단 이탈" },
+  { tag: "NO_SHOW", label: "미탑승 · 사전 미통보 이탈" },
   { tag: "HOST_UNRESPONSIVE", label: "정산 · 연락 무응답" },
-  { tag: "RUDE", label: "비매너 언행" },
+  { tag: "RUDE", label: "부적절한 언행" },
 ];
 
 export const REPORT_TAG_LABEL: Record<ReportTag, string> = {
-  NO_SHOW: "노쇼 · 무단 이탈",
+  NO_SHOW: "미탑승 · 사전 미통보 이탈",
   HOST_UNRESPONSIVE: "정산 · 연락 무응답",
-  RUDE: "비매너 언행",
+  RUDE: "부적절한 언행",
 };
 
 interface MemberReportButtonsProps {
@@ -110,7 +110,7 @@ export function MemberReportButtons({
       showToast(
         payload.penaltyApplied
           ? `${targetNickname}님에 대한 신고가 누적되어 신뢰점수 -2점이 즉시 반영되었습니다.`
-          : `${targetNickname}님에 대한 비매너 신고(${REPORT_TAG_LABEL[tag]})가 접수되었습니다.`,
+          : `${targetNickname}님에 대한 이용 불편 신고(${REPORT_TAG_LABEL[tag]})가 접수되었습니다.`,
         "success"
       );
     } catch {
@@ -129,7 +129,7 @@ export function MemberReportButtons({
           className="inline-flex items-center gap-1 text-[11px] font-medium text-ink-400 transition hover:text-accent-amber"
         >
           <Flag className="h-3 w-3" />
-          <span>비매너 신고</span>
+          <span>이용 불편 신고</span>
         </button>
       ) : (
         <div className="rounded-xl border border-amber-200/80 bg-white p-2.5">

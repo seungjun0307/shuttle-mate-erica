@@ -255,7 +255,7 @@ export function VirtualCardWidget({
               <span>
                 우버·타다 등 카드번호 입력 가능 택시앱에서{" "}
                 <strong>전용 1회용 가상카드</strong>로 결제해 방장 사비 부담과
-                먹튀 위험이 0원입니다.
+                미정산 위험이 0원입니다.
               </span>
             </li>
             <li className="flex items-start gap-2">
@@ -359,7 +359,7 @@ export function VirtualCardWidget({
                   <span>
                     {hasVotedCancel
                       ? `합의 취소 동의 중 · 철회 (${cancelVotesCount}/${majorityNeeded}명)`
-                      : `합의 취소 / 방장 잠수 탈출 (${cancelVotesCount}/${majorityNeeded}명)`}
+                      : `합의 취소 / 방장 미응답 해산 (${cancelVotesCount}/${majorityNeeded}명)`}
                   </span>
                 </button>
               )}

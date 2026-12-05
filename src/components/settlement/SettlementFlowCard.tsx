@@ -913,7 +913,7 @@ export function SettlementFlowCard({
                       <strong className="text-ink-850">
                         전원 완료 후 임의 이탈 잠금:
                       </strong>{" "}
-                      탑승 시작 후 먹튀 불가 (합의 취소 시 전원 환불)
+                      탑승 시작 후 임의 이탈 불가 (합의 취소 시 전원 환불)
                     </li>
                     <li>
                       <strong className="text-ink-850">

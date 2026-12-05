@@ -901,7 +901,7 @@ export function RoomDetailClient({ roomId }: RoomDetailClientProps) {
                     0 && (
                     <div className="border-t border-sand-200/80 pt-3">
                       <p className="mb-2 text-[11px] font-semibold text-ink-600">
-                        노쇼·무응답 등 문제가 있었다면 동승자를 신고할 수 있습니다
+                        미탑승·연락 두절 등 이용 문제가 있었다면 동승자를 신고할 수 있습니다
                       </p>
                       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                         {room.members

@@ -3735,7 +3735,7 @@ class MongoPrismaRoomRepository implements RoomRepository {
     if (existing.status === "RECRUITING") {
       throw new RoomDomainError(
         "ROOM_NOT_RECRUITING",
-        "인원 확정 이후 또는 종료된 택시팟에서만 비매너 신고를 접수할 수 있습니다.",
+        "인원 확정 이후 또는 종료된 택시팟에서만 이용 불편 신고를 접수할 수 있습니다.",
         409
       );
     }
@@ -5179,7 +5179,7 @@ export class LocalAtomicRoomRepository implements RoomRepository {
       if (room.status === "RECRUITING") {
         throw new RoomDomainError(
           "ROOM_NOT_RECRUITING",
-          "인원 확정 이후 또는 종료된 택시팟에서만 비매너 신고를 접수할 수 있습니다.",
+          "인원 확정 이후 또는 종료된 택시팟에서만 이용 불편 신고를 접수할 수 있습니다.",
           409
         );
       }

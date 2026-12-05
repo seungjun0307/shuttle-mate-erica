@@ -78,7 +78,7 @@ export function HostEscrowCardWidget({
               </span>
             </div>
             <p className="mt-0.5 text-[10px] text-white/55">
-              개별 원장 확인 완료 · 임의 퇴장 잠금 · 먹튀 0% 보장
+              개별 원장 확인 완료 · 임의 퇴장 잠금 · 미정산 위험 0% 보장
             </p>
           </div>
 
@@ -245,7 +245,7 @@ export function HostEscrowCardWidget({
                   <span>
                     {hasVotedCancel
                       ? `합의 취소 동의 중 · 철회 (${cancelVotesCount}/${majorityNeeded}명)`
-                      : `합의 취소 / 방장 잠수 탈출 (${cancelVotesCount}/${majorityNeeded}명)`}
+                      : `합의 취소 / 방장 미응답 해산 (${cancelVotesCount}/${majorityNeeded}명)`}
                   </span>
                 </button>
               )}
