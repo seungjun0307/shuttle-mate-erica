@@ -65,6 +65,11 @@ export const trustScoreSchema = z
 
 export const roomDirectionSchema = z.enum(["toCampus", "toStation"]);
 
+export const settlementModeSchema = z.enum([
+  "HOST_CARD_ESCROW",
+  "VIRTUAL_CARD",
+]);
+
 export const listRoomsQuerySchema = z
   .object({
     direction: roomDirectionSchema.optional(),
@@ -108,6 +113,7 @@ export const createRoomSchema = z
       .min(3000, "예상 요금은 최소 3,000원 이상이어야 합니다.")
       .max(50000, "예상 요금은 최대 50,000원 이하로 입력해 주세요.")
       .default(6000),
+    settlementMode: settlementModeSchema.optional().default("HOST_CARD_ESCROW"),
     host: z
       .object({
         userId: userIdSchema,
@@ -197,11 +203,6 @@ export const updateRoomPatchSchema = z
       d.pinnedNotice !== undefined,
     { message: "수정할 항목이 최소 1개 이상 필요합니다." }
   );
-
-export const settlementModeSchema = z.enum([
-  "HOST_CARD_ESCROW",
-  "VIRTUAL_CARD",
-]);
 
 export const reviewTagSchema = z.enum([
   "ON_TIME",

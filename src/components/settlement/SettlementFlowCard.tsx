@@ -145,7 +145,6 @@ export function SettlementFlowCard({
   const isMyPaymentRequired = requiredPayerIds.includes(currentUserId);
   const hasMyHeldDeposit = heldUserIds.has(currentUserId);
   const canSwitchMode =
-    !isRecruiting &&
     isHost &&
     stage === "IDLE" &&
     heldDeposits.length === 0 &&
@@ -577,6 +576,48 @@ export function SettlementFlowCard({
                     예치 중 누가 나가도 기예치금 전액 자동 환불 후 초기화
                   </li>
                 </ul>
+              </div>
+
+              {/* 모집 중 단계에서도 방장이 정산 방식을 미리 선택·변경 가능 */}
+              <div className="rounded-2xl border border-sand-200/80 bg-sand-50/80 p-3.5">
+                <div className="mb-2 flex items-center justify-between text-[11px]">
+                  <span className="font-bold text-ink-700">
+                    정산 방식 사전 설정
+                  </span>
+                  <span className="text-ink-400">
+                    {isHost ? "인원 확정 전 자유 변경" : "방장이 선택한 방식"}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    disabled={!canSwitchMode}
+                    onClick={() => void handleSelectMode("HOST_CARD_ESCROW")}
+                    className={cn(
+                      "rounded-xl border px-3 py-2 text-left text-[11px] font-semibold transition",
+                      isHostEscrow
+                        ? "border-ink-900 bg-ink-900 text-white"
+                        : "border-sand-200 bg-white text-ink-600 hover:border-sand-300",
+                      !canSwitchMode && !isHostEscrow && "cursor-not-allowed opacity-55"
+                    )}
+                  >
+                    방장 본인카드
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canSwitchMode}
+                    onClick={() => void handleSelectMode("VIRTUAL_CARD")}
+                    className={cn(
+                      "rounded-xl border px-3 py-2 text-left text-[11px] font-semibold transition",
+                      !isHostEscrow
+                        ? "border-ink-900 bg-ink-900 text-white"
+                        : "border-sand-200 bg-white text-ink-600 hover:border-sand-300",
+                      !canSwitchMode && isHostEscrow && "cursor-not-allowed opacity-55"
+                    )}
+                  >
+                    1회용 가상카드
+                  </button>
+                </div>
               </div>
             </div>
           </div>

@@ -60,6 +60,9 @@ export function CreateRoomModal({
   const [departureTime, setDepartureTime] = useState("08:50");
   const [maxCapacity, setMaxCapacity] = useState<(typeof CAPACITY_OPTIONS)[number]>(4);
   const [estimatedFare, setEstimatedFare] = useState(6000);
+  const [settlementMode, setSettlementMode] = useState<
+    "HOST_CARD_ESCROW" | "VIRTUAL_CARD"
+  >("HOST_CARD_ESCROW");
   const [memo, setMemo] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -85,6 +88,7 @@ export function CreateRoomModal({
     setDepartureTime(getDefaultDepartureTimeKst());
     setMaxCapacity(4);
     setEstimatedFare(6000);
+    setSettlementMode("HOST_CARD_ESCROW");
     setMemo("");
     setFormError(null);
   }, [open, initialDirection]);
@@ -159,6 +163,7 @@ export function CreateRoomModal({
           departureTime,
           maxCapacity,
           estimatedFare,
+          settlementMode,
           memo: memo.trim() || "택시 승강장에서 바로 탑승해요",
           host: {
             userId: user.userId,
@@ -442,6 +447,59 @@ export function CreateRoomModal({
               </span>{" "}
               · 하차 후 차액 자동 환급
             </p>
+          </div>
+
+          {/* 정산 방식 사전 선택 */}
+          <div>
+            <label className="block text-xs font-semibold text-ink-700">
+              정산 방식 (방장 사전 선택)
+            </label>
+            <div className="mt-1.5 grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setSettlementMode("HOST_CARD_ESCROW")}
+                className={cn(
+                  "rounded-2xl border p-3 text-left transition",
+                  settlementMode === "HOST_CARD_ESCROW"
+                    ? "border-ink-900 bg-ink-900 text-white"
+                    : "border-sand-300 bg-sand-50/70 text-ink-700 hover:bg-white"
+                )}
+              >
+                <div className="text-xs font-bold">방장 본인카드 정산</div>
+                <div
+                  className={cn(
+                    "mt-0.5 text-[10px]",
+                    settlementMode === "HOST_CARD_ESCROW"
+                      ? "text-sand-300"
+                      : "text-ink-400"
+                  )}
+                >
+                  방장 선결제 0원 · 계좌 자동정산
+                </div>
+              </button>
+              <button
+                type="button"
+                onClick={() => setSettlementMode("VIRTUAL_CARD")}
+                className={cn(
+                  "rounded-2xl border p-3 text-left transition",
+                  settlementMode === "VIRTUAL_CARD"
+                    ? "border-ink-900 bg-ink-900 text-white"
+                    : "border-sand-300 bg-sand-50/70 text-ink-700 hover:bg-white"
+                )}
+              >
+                <div className="text-xs font-bold">1회용 가상카드 발급</div>
+                <div
+                  className={cn(
+                    "mt-0.5 text-[10px]",
+                    settlementMode === "VIRTUAL_CARD"
+                      ? "text-sand-300"
+                      : "text-ink-400"
+                  )}
+                >
+                  전원 120% 예치 후 공용 카드 발급
+                </div>
+              </button>
+            </div>
           </div>
 
           {/* 인상착의 / 합류 메모 */}

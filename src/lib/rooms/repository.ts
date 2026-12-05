@@ -799,7 +799,7 @@ function computeNextSettlementTransition(
     };
   }
 
-  // 4) 정산 트랙 선택 (select_mode — MATCHED + IDLE + 방장 전용)
+  // 4) 정산 트랙 선택 (select_mode — RECRUITING/MATCHED + IDLE + 방장 전용)
   if (input.action === "select_mode") {
     if (room.hostId !== input.userId) {
       throw new RoomDomainError(
@@ -809,10 +809,10 @@ function computeNextSettlementTransition(
       );
     }
 
-    if (room.status !== "MATCHED") {
+    if (room.status !== "RECRUITING" && room.status !== "MATCHED") {
       throw new RoomDomainError(
-        "ROOM_NOT_LOCKED",
-        "먼저 모집을 마감(인원 확정)한 뒤 정산 방식을 선택할 수 있습니다.",
+        "SETTLEMENT_LOCKED",
+        "이미 종료되었거나 정산이 완료된 택시팟은 정산 방식을 변경할 수 없습니다.",
         409
       );
     }
@@ -825,12 +825,14 @@ function computeNextSettlementTransition(
       );
     }
 
-    const lockedCount = room.members.length;
-    const { preDepositTotal, preDepositPerPerson } = calculatePreDeposit(
-      room.estimatedFare,
-      lockedCount
-    );
-    const requiredPayerIds = computeRequiredPayerIds(room, input.mode);
+    const isStillRecruiting = room.status === "RECRUITING";
+    const lockedCount = isStillRecruiting ? 0 : room.members.length;
+    const { preDepositTotal, preDepositPerPerson } = isStillRecruiting
+      ? { preDepositTotal: 0, preDepositPerPerson: 0 }
+      : calculatePreDeposit(room.estimatedFare, lockedCount);
+    const requiredPayerIds = isStillRecruiting
+      ? []
+      : computeRequiredPayerIds(room, input.mode);
 
     return {
       nextSettlement: {
@@ -845,7 +847,9 @@ function computeNextSettlementTransition(
         collectedEscrowAmount: 0,
         virtualCardLast4: null,
         virtualCardLimit:
-          input.mode === "VIRTUAL_CARD" ? preDepositTotal : 0,
+          !isStillRecruiting && input.mode === "VIRTUAL_CARD"
+            ? preDepositTotal
+            : 0,
         hostPayoutAccountMasked:
           input.mode === "HOST_CARD_ESCROW" ? maskedAccount : null,
         hostPayoutAmount: 0,
@@ -859,9 +863,10 @@ function computeNextSettlementTransition(
           input.mode === "HOST_CARD_ESCROW"
             ? "트랙 1(방장 본인카드 · 계좌 자동정산) 모드가 선택되었습니다."
             : "트랙 2(1회용 가상카드 발급) 모드가 선택되었습니다.",
-        depositDeadlineAt:
-          room.settlement?.depositDeadlineAt ??
-          new Date(nowMs + DEPOSIT_TIMEOUT_MS).toISOString(),
+        depositDeadlineAt: isStillRecruiting
+          ? null
+          : (room.settlement?.depositDeadlineAt ??
+            new Date(nowMs + DEPOSIT_TIMEOUT_MS).toISOString()),
         virtualCardExpiresAt: null,
         settlementDeadlineAt: null,
         settledAt: null,
@@ -2836,6 +2841,34 @@ class MongoPrismaRoomRepository implements RoomRepository {
           messages: [],
           reviews: [],
           reports: [],
+          ...(input.settlementMode === "VIRTUAL_CARD"
+            ? {
+                settlement: toPrismaSettlementInput({
+                  mode: "VIRTUAL_CARD",
+                  stage: "IDLE",
+                  lockedMemberCount: 0,
+                  requiredPayerIds: [],
+                  paidUserIds: [],
+                  deposits: [],
+                  preDepositTotal: 0,
+                  preDepositPerPerson: 0,
+                  collectedEscrowAmount: 0,
+                  virtualCardLast4: null,
+                  virtualCardLimit: 0,
+                  hostPayoutAccountMasked: null,
+                  hostPayoutAmount: 0,
+                  hostNetShare: 0,
+                  actualFare: null,
+                  actualPerPerson: null,
+                  refundPerPerson: 0,
+                  extraChargePerPerson: 0,
+                  ocrScenarioLabel: null,
+                  lastEventNotice: null,
+                  settledAt: null,
+                  updatedAt: now.toISOString(),
+                }),
+              }
+            : {}),
         },
       });
       await prisma.userActiveLock
@@ -5277,7 +5310,33 @@ export class LocalAtomicRoomRepository implements RoomRepository {
         messages: [],
         reviews: [],
         reports: [],
-        settlement: null,
+        settlement:
+          input.settlementMode === "VIRTUAL_CARD"
+            ? {
+                mode: "VIRTUAL_CARD",
+                stage: "IDLE",
+                lockedMemberCount: 0,
+                requiredPayerIds: [],
+                paidUserIds: [],
+                deposits: [],
+                preDepositTotal: 0,
+                preDepositPerPerson: 0,
+                collectedEscrowAmount: 0,
+                virtualCardLast4: null,
+                virtualCardLimit: 0,
+                hostPayoutAccountMasked: null,
+                hostPayoutAmount: 0,
+                hostNetShare: 0,
+                actualFare: null,
+                actualPerPerson: null,
+                refundPerPerson: 0,
+                extraChargePerPerson: 0,
+                ocrScenarioLabel: null,
+                lastEventNotice: null,
+                settledAt: null,
+                updatedAt: now,
+              }
+            : null,
         createdAt: now,
         updatedAt: now,
       };
