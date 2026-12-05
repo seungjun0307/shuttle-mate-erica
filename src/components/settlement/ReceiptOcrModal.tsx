@@ -62,6 +62,7 @@ export function ReceiptOcrModal({
   const [submitting, setSubmitting] = useState(false);
   const [customFareInput, setCustomFareInput] = useState<string>("");
   const [fareAdjustmentReason, setFareAdjustmentReason] = useState("");
+  const [ocrSummary, setOcrSummary] = useState<string | null>(null);
 
   // 브라우저 메모리 누수 방지: ObjectURL 정리
   useEffect(() => {
@@ -82,6 +83,7 @@ export function ReceiptOcrModal({
     setSubmitting(false);
     setCustomFareInput("");
     setFareAdjustmentReason("");
+    setOcrSummary(null);
   }, [open, estimatedFare]);
 
   useEffect(() => {
@@ -104,8 +106,9 @@ export function ReceiptOcrModal({
     }, 950);
   };
 
-  const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
+  const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
     setFileError(null);
+    setOcrSummary(null);
     const file = e.target.files?.[0];
     if (!file) return;
 
@@ -127,13 +130,43 @@ export function ReceiptOcrModal({
     const preview = URL.createObjectURL(file);
     setUploadedPreviewUrl(preview);
     setUploadedFileName(file.name);
-    triggerScanAnimation();
+    setScanned(false);
+    setScanning(true);
+
+    try {
+      const formData = new FormData();
+      formData.append("file", file);
+      const res = await fetch("/api/ocr/receipt", {
+        method: "POST",
+        body: formData,
+      });
+      const payload = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        actualFare?: number | null;
+        summary?: string;
+      } | null;
+
+      if (res.ok && payload?.ok) {
+        if (typeof payload.actualFare === "number") {
+          setCustomFareInput(String(payload.actualFare));
+        }
+        if (payload.summary) {
+          setOcrSummary(payload.summary);
+        }
+      }
+    } catch {
+      // 네트워크 오류 시 수동 입력 폴백
+    } finally {
+      setScanning(false);
+      setScanned(true);
+    }
   };
 
   const handlePickPreset = (preset: ReceiptOcrPreset) => {
     setFileError(null);
     setCustomFareInput("");
     setFareAdjustmentReason("");
+    setOcrSummary(null);
     setSelectedPreset(preset);
     triggerScanAnimation();
   };
@@ -170,11 +203,13 @@ export function ReceiptOcrModal({
     setFileError(null);
     setSubmitting(true);
     try {
-      const label = uploadedFileName
-        ? `업로드 영수증 OCR (${effectiveActualFare.toLocaleString("ko-KR")}원)`
-        : parsedCustomFare !== null
-          ? `쿠폰/직접 인식 영수증 (${effectiveActualFare.toLocaleString("ko-KR")}원)`
-          : `${selectedPreset.title} · 모의 OCR (${selectedPreset.confidence}%)`;
+      const label =
+        ocrSummary ??
+        (uploadedFileName
+          ? `업로드 영수증 OCR (${effectiveActualFare.toLocaleString("ko-KR")}원)`
+          : parsedCustomFare !== null
+            ? `쿠폰/직접 인식 영수증 (${effectiveActualFare.toLocaleString("ko-KR")}원)`
+            : `${selectedPreset.title} · 모의 OCR (${selectedPreset.confidence}%)`);
       await onSubmitSettlement({
         actualFare: calc.actualFare,
         ocrScenarioLabel: label,
