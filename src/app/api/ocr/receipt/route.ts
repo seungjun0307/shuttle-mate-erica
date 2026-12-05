@@ -52,39 +52,56 @@ export async function POST(request: Request) {
     const bytes = Buffer.from(await file.arrayBuffer());
     const base64Data = bytes.toString("base64");
 
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          contents: [
-            {
-              parts: [
-                {
-                  text: `한국 택시 영수증 또는 카카오 T 결제 내역 이미지입니다.
+    const models = [
+      process.env.GEMINI_MODEL?.trim() || "gemini-3-flash-preview",
+      "gemini-2.5-flash",
+    ];
+
+    let data: {
+      candidates?: Array<{
+        content?: { parts?: Array<{ text?: string }> };
+      }>;
+    } | null = null;
+
+    for (const model of models) {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [
+              {
+                parts: [
+                  {
+                    text: `한국 택시 영수증 또는 카카오 T 결제 내역 이미지입니다.
 총 결제 금액(원 단위 정수)과 짧은 인식 요약(예: "카카오 T 결제 6,400원")을 JSON으로 반환하세요.
 금액을 찾을 수 없으면 actualFare를 null로 반환하세요.
 스키마: {"actualFare": number | null, "summary": string}`,
-                },
-                {
-                  inlineData: {
-                    mimeType: file.type,
-                    data: base64Data,
                   },
-                },
-              ],
+                  {
+                    inlineData: {
+                      mimeType: file.type,
+                      data: base64Data,
+                    },
+                  },
+                ],
+              },
+            ],
+            generationConfig: {
+              responseMimeType: "application/json",
+              temperature: 0,
             },
-          ],
-          generationConfig: {
-            responseMimeType: "application/json",
-            temperature: 0,
-          },
-        }),
+          }),
+        }
+      );
+      if (res.ok) {
+        data = (await res.json().catch(() => null)) as typeof data;
+        if (data?.candidates?.[0]) break;
       }
-    );
+    }
 
-    if (!res.ok) {
+    if (!data?.candidates?.[0]) {
       return jsonSuccess({
         ok: true,
         mode: "fallback",
@@ -92,12 +109,6 @@ export async function POST(request: Request) {
         summary: "영수증 자동 인식에 실패했습니다. 아래에서 금액을 직접 입력해 주세요.",
       });
     }
-
-    const data = (await res.json().catch(() => null)) as {
-      candidates?: Array<{
-        content?: { parts?: Array<{ text?: string }> };
-      }>;
-    } | null;
 
     const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text ?? "{}";
     let parsed: { actualFare?: unknown; summary?: unknown } = {};
