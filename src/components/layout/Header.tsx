@@ -2,10 +2,12 @@
 
 import { useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   AlertTriangle,
   CarTaxiFront,
   Flame,
+  LogOut,
   Moon,
   ShieldCheck,
   UserRound,
@@ -61,7 +63,8 @@ function getHeaderStatusConfig(
 
 export function Header({ servicePhase, statusLabel }: HeaderProps) {
   const { showToast } = useToast();
-  const { user } = useUserSession();
+  const { user, logoutAccount } = useUserSession();
+  const router = useRouter();
   const [profileOpen, setProfileOpen] = useState(false);
   const status = getHeaderStatusConfig(servicePhase, statusLabel);
 
@@ -102,6 +105,23 @@ export function Header({ servicePhase, statusLabel }: HeaderProps) {
             </Link>
           )}
 
+          {!user.isAuthenticated && (
+            <>
+              <Link
+                href="/login"
+                className="inline-flex items-center rounded-full bg-ink-900 px-3.5 py-1.5 text-xs font-semibold text-white shadow-bento transition hover:bg-ink-700 active:scale-[0.98]"
+              >
+                로그인
+              </Link>
+              <Link
+                href="/signup"
+                className="hidden items-center rounded-full border border-sand-200 bg-white px-3.5 py-1.5 text-xs font-semibold text-ink-800 shadow-bento transition hover:bg-sand-50 active:scale-[0.98] sm:inline-flex"
+              >
+                회원가입
+              </Link>
+            </>
+          )}
+
           <button
             type="button"
             onClick={() => setProfileOpen(true)}
@@ -113,6 +133,22 @@ export function Header({ servicePhase, statusLabel }: HeaderProps) {
               {user.trustScore}점
             </span>
           </button>
+
+          {user.isAuthenticated && (
+            <button
+              type="button"
+              onClick={async () => {
+                await logoutAccount();
+                showToast("로그아웃되었습니다.");
+                router.replace("/");
+                router.refresh();
+              }}
+              className="inline-flex items-center gap-1.5 rounded-full border border-sand-200 bg-white px-3 py-1.5 text-xs font-medium text-ink-700 shadow-bento transition hover:border-sand-300 hover:bg-sand-50 active:scale-[0.98]"
+            >
+              <LogOut className="h-3.5 w-3.5 text-ink-500" />
+              <span>로그아웃</span>
+            </button>
+          )}
 
           <button
             type="button"

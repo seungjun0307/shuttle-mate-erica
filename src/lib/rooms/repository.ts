@@ -129,11 +129,24 @@ export interface RoomRepository {
     input: UpdateProfileInput
   ): Promise<UserProfileMetaDTO>;
   issueEmailOtp(
-    email: string
+    email: string,
+    purpose?: "REGISTER" | "RESET"
   ): Promise<{ maskedEmail: string; expiresAt: string; code: string }>;
   registerWithOtp(input: RegisterAccountInput): Promise<AuthUserDTO>;
   loginWithPassword(email: string, password: string): Promise<AuthUserDTO>;
   getAuthUserById(userId: string): Promise<AuthUserDTO | null>;
+  isNicknameAvailable(nickname: string): Promise<boolean>;
+  resetPasswordWithOtp(
+    email: string,
+    otpCode: string,
+    newPassword: string
+  ): Promise<void>;
+  changePassword(
+    userId: string,
+    currentPassword: string,
+    newPassword: string
+  ): Promise<AuthUserDTO>;
+  deleteAccount(userId: string, password: string): Promise<void>;
   adminListOverview(): Promise<AdminOverviewDTO>;
   adminForceDisbandRoom(roomId: string, reason?: string): Promise<RoomDTO>;
   adminKickMemberFromRoom(
@@ -151,6 +164,9 @@ const OBJECT_ID_PATTERN = /^[a-fA-F0-9]{24}$/;
 const OTP_TTL_MS = 5 * 60 * 1000;
 const OTP_RESEND_COOLDOWN_MS = 60 * 1000;
 const OTP_MAX_ATTEMPTS = 5;
+const LOGIN_MAX_FAILURES = 5;
+const LOGIN_LOCK_MS = 10 * 60 * 1000;
+const RESERVED_NICKNAMES = ["관리자", "운영자", "admin", "셔틀메이트"];
 const ACCOUNT_BASE_TRUST = 40;
 
 /** 학우 1인이 누적할 수 있는 신뢰점수 가산·감산 한도 (기본 점수 + bonus ∈ [0, 100]) */
@@ -3985,6 +4001,21 @@ class MongoPrismaRoomRepository implements RoomRepository {
     }
 
     const nowDate = new Date();
+    const isAccountUser = Boolean(
+      await prisma.user.findUnique({
+        where: { userId: input.userId },
+        select: { id: true },
+      })
+    );
+    if (isAccountUser && isNicknameChanging) {
+      if (!(await this.isNicknameAvailable(input.nickname))) {
+        throw new RoomDomainError(
+          "ALREADY_REGISTERED",
+          "이미 사용 중이거나 사용할 수 없는 닉네임입니다.",
+          409
+        );
+      }
+    }
     const row = await prisma.userTrust.upsert({
       where: { userId: input.userId },
       create: {
@@ -3998,6 +4029,13 @@ class MongoPrismaRoomRepository implements RoomRepository {
         ...(isNicknameChanging ? { nicknameChangedAt: nowDate } : {}),
       },
     });
+
+    if (isAccountUser) {
+      await prisma.user.update({
+        where: { userId: input.userId },
+        data: { nickname: input.nickname },
+      });
+    }
 
     const effectiveChangedAtMs = row.nicknameChangedAt?.getTime() ?? null;
     const withinCooldown =
@@ -4024,6 +4062,7 @@ class MongoPrismaRoomRepository implements RoomRepository {
       role: "USER" | "ADMIN";
       status: "ACTIVE" | "SUSPENDED";
       verifiedAt: Date;
+      tokenVersion: number;
     },
     bonus: number
   ): AuthUserDTO {
@@ -4042,11 +4081,13 @@ class MongoPrismaRoomRepository implements RoomRepository {
       baseTrustScore: ACCOUNT_BASE_TRUST,
       trustScore,
       verifiedAt: user.verifiedAt.toISOString(),
+      tokenVersion: user.tokenVersion,
     };
   }
 
   async issueEmailOtp(
-    email: string
+    email: string,
+    purpose: "REGISTER" | "RESET" = "REGISTER"
   ): Promise<{ maskedEmail: string; expiresAt: string; code: string }> {
     const prisma = getPrismaClient();
     const emailHash = hashEmail(email);
@@ -4056,11 +4097,18 @@ class MongoPrismaRoomRepository implements RoomRepository {
       where: { emailHash },
       select: { id: true },
     });
-    if (existingUser) {
+    if (purpose === "REGISTER" && existingUser) {
       throw new RoomDomainError(
         "ALREADY_REGISTERED",
-        "이미 가입된 한양대 이메일입니다. 로그인 탭에서 로그인해 주세요.",
+        "이미 가입된 한양대 이메일입니다. 로그인 화면에서 로그인해 주세요.",
         409
+      );
+    }
+    if (purpose === "RESET" && !existingUser) {
+      throw new RoomDomainError(
+        "VALIDATION_ERROR",
+        "가입된 계정이 없는 이메일입니다. 회원가입을 먼저 진행해 주세요.",
+        404
       );
     }
 
@@ -4112,6 +4160,14 @@ class MongoPrismaRoomRepository implements RoomRepository {
     const prisma = getPrismaClient();
     const emailHash = hashEmail(input.email);
     const maskedEmail = maskEmail(input.email);
+
+    if (!(await this.isNicknameAvailable(input.nickname))) {
+      throw new RoomDomainError(
+        "ALREADY_REGISTERED",
+        "이미 사용 중이거나 사용할 수 없는 닉네임입니다.",
+        409
+      );
+    }
 
     const existingUser = await prisma.user.findUnique({
       where: { emailHash },
@@ -4208,12 +4264,41 @@ class MongoPrismaRoomRepository implements RoomRepository {
     const prisma = getPrismaClient();
     const emailHash = hashEmail(email);
     const user = await prisma.user.findUnique({ where: { emailHash } });
+    if (user?.lockedUntil && user.lockedUntil.getTime() > Date.now()) {
+      const waitMin = Math.ceil(
+        (user.lockedUntil.getTime() - Date.now()) / 60_000
+      );
+      throw new RoomDomainError(
+        "RATE_LIMITED",
+        `로그인 시도 횟수를 초과했습니다. ${waitMin}분 후 다시 시도해 주세요.`,
+        429
+      );
+    }
     if (!user || !verifyPassword(password, user.passwordHash)) {
+      if (user) {
+        const nextFailures = user.failedLoginCount + 1;
+        const shouldLock = nextFailures >= LOGIN_MAX_FAILURES;
+        await prisma.user.update({
+          where: { userId: user.userId },
+          data: {
+            failedLoginCount: shouldLock ? 0 : nextFailures,
+            lockedUntil: shouldLock
+              ? new Date(Date.now() + LOGIN_LOCK_MS)
+              : null,
+          },
+        });
+      }
       throw new RoomDomainError(
         "UNAUTHORIZED",
         "이메일 또는 비밀번호가 올바르지 않습니다.",
         401
       );
+    }
+    if (user.failedLoginCount > 0 || user.lockedUntil) {
+      await prisma.user.update({
+        where: { userId: user.userId },
+        data: { failedLoginCount: 0, lockedUntil: null },
+      });
     }
     if (user.status === "SUSPENDED") {
       throw new RoomDomainError(
@@ -4232,6 +4317,129 @@ class MongoPrismaRoomRepository implements RoomRepository {
     if (!user) return null;
     const bonus = await this.getUserTrustBonus(user.userId);
     return this.mapPrismaUserToAuthDTO(user, bonus);
+  }
+
+  async isNicknameAvailable(nickname: string): Promise<boolean> {
+    const lowered = nickname.trim().toLowerCase();
+    if (RESERVED_NICKNAMES.some((r) => lowered.includes(r.toLowerCase()))) {
+      return false;
+    }
+    const prisma = getPrismaClient();
+    const found = await prisma.user.findFirst({
+      where: { nickname: { equals: nickname.trim(), mode: "insensitive" } },
+      select: { id: true },
+    });
+    return !found;
+  }
+
+  private async consumeOtpOrThrow(
+    emailHash: string,
+    code: string
+  ): Promise<void> {
+    const prisma = getPrismaClient();
+    const otpRecord = await prisma.emailOtp.findUnique({
+      where: { emailHash },
+    });
+    if (!otpRecord) {
+      throw new RoomDomainError(
+        "VALIDATION_ERROR",
+        "먼저 이메일 인증번호를 요청해 주세요.",
+        400
+      );
+    }
+    if (Date.now() > otpRecord.expiresAt.getTime()) {
+      await prisma.emailOtp.delete({ where: { emailHash } }).catch(() => {});
+      throw new RoomDomainError(
+        "VALIDATION_ERROR",
+        "인증번호 유효시간(5분)이 만료되었습니다. 새 인증번호를 발급받아 주세요.",
+        400
+      );
+    }
+    if (!verifyOtpCode(emailHash, code, otpRecord.otpHash)) {
+      const nextAttempts = otpRecord.attempts + 1;
+      if (nextAttempts >= OTP_MAX_ATTEMPTS) {
+        await prisma.emailOtp.delete({ where: { emailHash } }).catch(() => {});
+      } else {
+        await prisma.emailOtp.update({
+          where: { emailHash },
+          data: { attempts: nextAttempts },
+        });
+      }
+      throw new RoomDomainError(
+        "VALIDATION_ERROR",
+        `인증번호가 일치하지 않습니다. (${nextAttempts}/${OTP_MAX_ATTEMPTS}회)`,
+        400
+      );
+    }
+    await prisma.emailOtp.delete({ where: { emailHash } }).catch(() => {});
+  }
+
+  async resetPasswordWithOtp(
+    email: string,
+    otpCode: string,
+    newPassword: string
+  ): Promise<void> {
+    const prisma = getPrismaClient();
+    const emailHash = hashEmail(email);
+    const user = await prisma.user.findUnique({ where: { emailHash } });
+    if (!user) {
+      throw new RoomDomainError(
+        "VALIDATION_ERROR",
+        "가입된 계정이 없는 이메일입니다.",
+        404
+      );
+    }
+    await this.consumeOtpOrThrow(emailHash, otpCode);
+    await prisma.user.update({
+      where: { userId: user.userId },
+      data: {
+        passwordHash: hashPassword(newPassword),
+        tokenVersion: { increment: 1 },
+        failedLoginCount: 0,
+        lockedUntil: null,
+      },
+    });
+  }
+
+  async changePassword(
+    userId: string,
+    currentPassword: string,
+    newPassword: string
+  ): Promise<AuthUserDTO> {
+    const prisma = getPrismaClient();
+    const user = await prisma.user.findUnique({ where: { userId } });
+    if (!user || !verifyPassword(currentPassword, user.passwordHash)) {
+      throw new RoomDomainError(
+        "UNAUTHORIZED",
+        "현재 비밀번호가 올바르지 않습니다.",
+        401
+      );
+    }
+    const updated = await prisma.user.update({
+      where: { userId },
+      data: {
+        passwordHash: hashPassword(newPassword),
+        tokenVersion: { increment: 1 },
+      },
+    });
+    const bonus = await this.getUserTrustBonus(userId);
+    return this.mapPrismaUserToAuthDTO(updated, bonus);
+  }
+
+  async deleteAccount(userId: string, password: string): Promise<void> {
+    const prisma = getPrismaClient();
+    const user = await prisma.user.findUnique({ where: { userId } });
+    if (!user || !verifyPassword(password, user.passwordHash)) {
+      throw new RoomDomainError(
+        "UNAUTHORIZED",
+        "비밀번호가 올바르지 않습니다.",
+        401
+      );
+    }
+    await this.ensureNoActiveRoom(userId);
+    await prisma.user.delete({ where: { userId } });
+    await prisma.userTrust.deleteMany({ where: { userId } });
+    await prisma.userActiveLock.deleteMany({ where: { userId } });
   }
 
   async adminListOverview(): Promise<AdminOverviewDTO> {
@@ -4514,6 +4722,9 @@ interface LocalUserRecord {
   role: "USER" | "ADMIN";
   status: "ACTIVE" | "SUSPENDED";
   verifiedAt: string;
+  tokenVersion: number;
+  failedLoginCount: number;
+  lockedUntilMs: number | null;
 }
 
 interface LocalOtpRecord {
@@ -5954,6 +6165,19 @@ export class LocalAtomicRoomRepository implements RoomRepository {
     const nextChangedAt = isNicknameChanging
       ? new Date().toISOString()
       : existing?.nicknameChangedAt ?? null;
+    const accountRecord = state.usersByUserId!.get(input.userId);
+    if (accountRecord && isNicknameChanging) {
+      if (!(await this.isNicknameAvailable(input.nickname))) {
+        throw new RoomDomainError(
+          "ALREADY_REGISTERED",
+          "이미 사용 중이거나 사용할 수 없는 닉네임입니다.",
+          409
+        );
+      }
+    }
+    if (accountRecord) {
+      accountRecord.nickname = input.nickname;
+    }
     state.profileMeta!.set(input.userId, {
       nickname: input.nickname,
       nicknameChangedAt: nextChangedAt,
@@ -5977,21 +6201,31 @@ export class LocalAtomicRoomRepository implements RoomRepository {
       baseTrustScore: ACCOUNT_BASE_TRUST,
       trustScore: Math.max(0, Math.min(100, ACCOUNT_BASE_TRUST + bonus)),
       verifiedAt: user.verifiedAt,
+      tokenVersion: user.tokenVersion,
     };
   }
 
   async issueEmailOtp(
-    email: string
+    email: string,
+    purpose: "REGISTER" | "RESET" = "REGISTER"
   ): Promise<{ maskedEmail: string; expiresAt: string; code: string }> {
     const state = this.ensureSeeded();
     const emailHash = hashEmail(email);
     const maskedEmail = maskEmail(email);
 
-    if (state.usersByEmailHash!.has(emailHash)) {
+    const exists = state.usersByEmailHash!.has(emailHash);
+    if (purpose === "REGISTER" && exists) {
       throw new RoomDomainError(
         "ALREADY_REGISTERED",
-        "이미 가입된 한양대 이메일입니다. 로그인 탭에서 로그인해 주세요.",
+        "이미 가입된 한양대 이메일입니다. 로그인 화면에서 로그인해 주세요.",
         409
+      );
+    }
+    if (purpose === "RESET" && !exists) {
+      throw new RoomDomainError(
+        "VALIDATION_ERROR",
+        "가입된 계정이 없는 이메일입니다. 회원가입을 먼저 진행해 주세요.",
+        404
       );
     }
 
@@ -6030,6 +6264,14 @@ export class LocalAtomicRoomRepository implements RoomRepository {
     const state = this.ensureSeeded();
     const emailHash = hashEmail(input.email);
     const maskedEmail = maskEmail(input.email);
+
+    if (!(await this.isNicknameAvailable(input.nickname))) {
+      throw new RoomDomainError(
+        "ALREADY_REGISTERED",
+        "이미 사용 중이거나 사용할 수 없는 닉네임입니다.",
+        409
+      );
+    }
 
     if (state.usersByEmailHash!.has(emailHash)) {
       throw new RoomDomainError(
@@ -6086,6 +6328,9 @@ export class LocalAtomicRoomRepository implements RoomRepository {
       role: "USER",
       status: "ACTIVE",
       verifiedAt: new Date().toISOString(),
+      tokenVersion: 0,
+      failedLoginCount: 0,
+      lockedUntilMs: null,
     };
     state.usersByUserId!.set(userId, record);
     state.usersByEmailHash!.set(emailHash, record);
@@ -6105,13 +6350,30 @@ export class LocalAtomicRoomRepository implements RoomRepository {
     const state = this.ensureSeeded();
     const emailHash = hashEmail(email);
     const record = state.usersByEmailHash!.get(emailHash);
+    if (record?.lockedUntilMs && record.lockedUntilMs > Date.now()) {
+      const waitMin = Math.ceil((record.lockedUntilMs - Date.now()) / 60_000);
+      throw new RoomDomainError(
+        "RATE_LIMITED",
+        `로그인 시도 횟수를 초과했습니다. ${waitMin}분 후 다시 시도해 주세요.`,
+        429
+      );
+    }
     if (!record || !verifyPassword(password, record.passwordHash)) {
+      if (record) {
+        record.failedLoginCount += 1;
+        if (record.failedLoginCount >= LOGIN_MAX_FAILURES) {
+          record.failedLoginCount = 0;
+          record.lockedUntilMs = Date.now() + LOGIN_LOCK_MS;
+        }
+      }
       throw new RoomDomainError(
         "UNAUTHORIZED",
         "이메일 또는 비밀번호가 올바르지 않습니다.",
         401
       );
     }
+    record.failedLoginCount = 0;
+    record.lockedUntilMs = null;
     if (record.status === "SUSPENDED") {
       throw new RoomDomainError(
         "ACCOUNT_SUSPENDED",
@@ -6129,6 +6391,109 @@ export class LocalAtomicRoomRepository implements RoomRepository {
     if (!record) return null;
     const bonus = await this.getUserTrustBonus(userId);
     return this.mapLocalUserToAuthDTO(record, bonus);
+  }
+
+  async isNicknameAvailable(nickname: string): Promise<boolean> {
+    const state = this.ensureSeeded();
+    const lowered = nickname.trim().toLowerCase();
+    if (RESERVED_NICKNAMES.some((r) => lowered.includes(r.toLowerCase()))) {
+      return false;
+    }
+    for (const u of Array.from(state.usersByUserId!.values())) {
+      if (u.nickname.toLowerCase() === lowered) return false;
+    }
+    return true;
+  }
+
+  private consumeOtpOrThrowLocal(emailHash: string, code: string): void {
+    const state = this.ensureSeeded();
+    const otpRecord = state.emailOtps!.get(emailHash);
+    if (!otpRecord) {
+      throw new RoomDomainError(
+        "VALIDATION_ERROR",
+        "먼저 이메일 인증번호를 요청해 주세요.",
+        400
+      );
+    }
+    if (Date.now() > otpRecord.expiresAtMs) {
+      state.emailOtps!.delete(emailHash);
+      throw new RoomDomainError(
+        "VALIDATION_ERROR",
+        "인증번호 유효시간(5분)이 만료되었습니다. 새 인증번호를 발급받아 주세요.",
+        400
+      );
+    }
+    if (!verifyOtpCode(emailHash, code, otpRecord.otpHash)) {
+      otpRecord.attempts += 1;
+      if (otpRecord.attempts >= OTP_MAX_ATTEMPTS) {
+        state.emailOtps!.delete(emailHash);
+      }
+      throw new RoomDomainError(
+        "VALIDATION_ERROR",
+        `인증번호가 일치하지 않습니다. (${otpRecord.attempts}/${OTP_MAX_ATTEMPTS}회)`,
+        400
+      );
+    }
+    state.emailOtps!.delete(emailHash);
+  }
+
+  async resetPasswordWithOtp(
+    email: string,
+    otpCode: string,
+    newPassword: string
+  ): Promise<void> {
+    const state = this.ensureSeeded();
+    const emailHash = hashEmail(email);
+    const record = state.usersByEmailHash!.get(emailHash);
+    if (!record) {
+      throw new RoomDomainError(
+        "VALIDATION_ERROR",
+        "가입된 계정이 없는 이메일입니다.",
+        404
+      );
+    }
+    this.consumeOtpOrThrowLocal(emailHash, otpCode);
+    record.passwordHash = hashPassword(newPassword);
+    record.tokenVersion += 1;
+    record.failedLoginCount = 0;
+    record.lockedUntilMs = null;
+  }
+
+  async changePassword(
+    userId: string,
+    currentPassword: string,
+    newPassword: string
+  ): Promise<AuthUserDTO> {
+    const state = this.ensureSeeded();
+    const record = state.usersByUserId!.get(userId);
+    if (!record || !verifyPassword(currentPassword, record.passwordHash)) {
+      throw new RoomDomainError(
+        "UNAUTHORIZED",
+        "현재 비밀번호가 올바르지 않습니다.",
+        401
+      );
+    }
+    record.passwordHash = hashPassword(newPassword);
+    record.tokenVersion += 1;
+    return this.mapLocalUserToAuthDTO(record, await this.getUserTrustBonus(userId));
+  }
+
+  async deleteAccount(userId: string, password: string): Promise<void> {
+    const state = this.ensureSeeded();
+    const record = state.usersByUserId!.get(userId);
+    if (!record || !verifyPassword(password, record.passwordHash)) {
+      throw new RoomDomainError(
+        "UNAUTHORIZED",
+        "비밀번호가 올바르지 않습니다.",
+        401
+      );
+    }
+    this.ensureNoActiveRoom(userId);
+    state.usersByUserId!.delete(userId);
+    state.usersByEmailHash!.delete(record.emailHash);
+    state.profileMeta!.delete(userId);
+    state.trustBonus!.delete(userId);
+    state.userActiveLocks!.delete(userId);
   }
 
   async adminListOverview(): Promise<AdminOverviewDTO> {

@@ -2,6 +2,7 @@ import { z } from "zod";
 import { enforceRateLimit } from "@/lib/api/rateLimit";
 import { jsonError, jsonSuccess, parseJsonBody } from "@/lib/api/response";
 import { issueSessionToken } from "@/lib/api/sessionAuth";
+import { getRoomRepository } from "@/lib/rooms/repository";
 import { RoomDomainError } from "@/lib/rooms/types";
 import { userIdSchema } from "@/lib/rooms/validation";
 
@@ -31,6 +32,20 @@ export async function POST(request: Request) {
       throw new RoomDomainError(
         "FORBIDDEN",
         "프로덕션 모드에서는 시연용 공용 계정의 세션을 발급할 수 없습니다.",
+        403
+      );
+    }
+
+    // 정식 계정(u_*) · 관리자 ID는 비밀번호 로그인 없이 이 게스트용 API로 세션을 받을 수 없음 (계정 사칭 차단)
+    const repo = getRoomRepository();
+    if (
+      userId.startsWith("u_") ||
+      userId === "erica_admin" ||
+      (await repo.getAuthUserById(userId))
+    ) {
+      throw new RoomDomainError(
+        "FORBIDDEN",
+        "정식 계정은 로그인을 통해서만 인증할 수 있습니다.",
         403
       );
     }

@@ -20,6 +20,7 @@ export interface AuthUserDTO {
   baseTrustScore: number;
   trustScore: number;
   verifiedAt: string;
+  tokenVersion?: number;
 }
 
 export interface AdminUserSummaryDTO {

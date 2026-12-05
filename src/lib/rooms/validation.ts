@@ -385,23 +385,37 @@ const hanyangEmailSchema = z
 export const sendOtpSchema = z
   .object({
     email: hanyangEmailSchema,
+    purpose: z.enum(["REGISTER", "RESET"]).optional().default("REGISTER"),
   })
   .strict();
+
+export const strongPasswordSchema = z
+  .string()
+  .min(8, "비밀번호는 최소 8자 이상이어야 합니다.")
+  .max(64, "비밀번호는 최대 64자까지 입력할 수 있습니다.")
+  .refine((v) => /[A-Za-z]/.test(v) && /\d/.test(v), {
+    message: "비밀번호는 영문과 숫자를 모두 포함해야 합니다.",
+  });
+
+const otpCodeSchema = z
+  .string()
+  .trim()
+  .regex(/^\d{6}$/, "6자리 숫자 인증번호를 입력해 주세요.");
 
 export const registerAccountSchema = z
   .object({
     email: hanyangEmailSchema,
-    otpCode: z
-      .string()
-      .trim()
-      .regex(/^\d{6}$/, "6자리 숫자 인증번호를 입력해 주세요."),
-    password: z
-      .string()
-      .min(8, "비밀번호는 최소 8자 이상이어야 합니다.")
-      .max(64, "비밀번호는 최대 64자까지 입력할 수 있습니다."),
+    otpCode: otpCodeSchema,
+    password: strongPasswordSchema,
+    confirmPassword: z.string().max(64),
     nickname: nicknameSchema,
+    remember: z.boolean().optional().default(false),
   })
-  .strict();
+  .strict()
+  .refine((d) => d.password === d.confirmPassword, {
+    message: "비밀번호와 비밀번호 확인이 일치하지 않습니다.",
+    path: ["confirmPassword"],
+  });
 
 export const loginAccountSchema = z
   .object({
@@ -410,6 +424,42 @@ export const loginAccountSchema = z
       .string()
       .min(1, "비밀번호를 입력해 주세요.")
       .max(64, "비밀번호는 최대 64자 이하입니다."),
+    remember: z.boolean().optional().default(false),
+  })
+  .strict();
+
+export const resetPasswordSchema = z
+  .object({
+    email: hanyangEmailSchema,
+    otpCode: otpCodeSchema,
+    newPassword: strongPasswordSchema,
+    confirmPassword: z.string().max(64),
+  })
+  .strict()
+  .refine((d) => d.newPassword === d.confirmPassword, {
+    message: "새 비밀번호와 비밀번호 확인이 일치하지 않습니다.",
+    path: ["confirmPassword"],
+  });
+
+export const changePasswordSchema = z
+  .object({
+    currentPassword: z.string().min(1, "현재 비밀번호를 입력해 주세요.").max(64),
+    newPassword: strongPasswordSchema,
+    confirmPassword: z.string().max(64),
+  })
+  .strict()
+  .refine((d) => d.newPassword === d.confirmPassword, {
+    message: "새 비밀번호와 비밀번호 확인이 일치하지 않습니다.",
+    path: ["confirmPassword"],
+  })
+  .refine((d) => d.newPassword !== d.currentPassword, {
+    message: "새 비밀번호는 현재 비밀번호와 달라야 합니다.",
+    path: ["newPassword"],
+  });
+
+export const deleteAccountSchema = z
+  .object({
+    password: z.string().min(1, "비밀번호를 입력해 주세요.").max(64),
   })
   .strict();
 
@@ -443,6 +493,9 @@ export const adminSuspendUserSchema = z
   .strict();
 
 export type SendOtpInput = z.infer<typeof sendOtpSchema>;
+export type ResetPasswordInput = z.infer<typeof resetPasswordSchema>;
+export type ChangePasswordInput = z.infer<typeof changePasswordSchema>;
+export type DeleteAccountInput = z.infer<typeof deleteAccountSchema>;
 export type RegisterAccountInput = z.infer<typeof registerAccountSchema>;
 export type LoginAccountInput = z.infer<typeof loginAccountSchema>;
 export type AdminLoginInput = z.infer<typeof adminLoginSchema>;

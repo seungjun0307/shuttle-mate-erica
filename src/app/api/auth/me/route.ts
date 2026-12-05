@@ -1,4 +1,6 @@
-import { jsonError, jsonSuccess } from "@/lib/api/response";
+import { NextResponse } from "next/server";
+import { withClearedAuthCookie } from "@/lib/api/accountSession";
+import { jsonError } from "@/lib/api/response";
 import {
   readAuthCookieFromRequest,
   verifySessionToken,
@@ -11,15 +13,15 @@ export async function GET(request: Request) {
   try {
     const cookieToken = readAuthCookieFromRequest(request);
     if (!cookieToken) {
-      return jsonSuccess({ ok: true, user: null });
+      return NextResponse.json({ ok: true, user: null });
     }
     const verified = verifySessionToken(cookieToken);
     if (!verified) {
-      return jsonSuccess({ ok: true, user: null });
+      return withClearedAuthCookie(NextResponse.json({ ok: true, user: null }));
     }
 
     if (verified.role === "ADMIN" && verified.userId === "erica_admin") {
-      return jsonSuccess({
+      return NextResponse.json({
         ok: true,
         user: {
           userId: "erica_admin",
@@ -39,11 +41,15 @@ export async function GET(request: Request) {
 
     const repo = getRoomRepository();
     const user = await repo.getAuthUserById(verified.userId);
-    if (!user || user.status === "SUSPENDED") {
-      return jsonSuccess({ ok: true, user: null });
+    if (
+      !user ||
+      user.status === "SUSPENDED" ||
+      (user.tokenVersion ?? 0) !== verified.tokenVersion
+    ) {
+      return withClearedAuthCookie(NextResponse.json({ ok: true, user: null }));
     }
 
-    return jsonSuccess({ ok: true, user, token: cookieToken });
+    return NextResponse.json({ ok: true, user, token: cookieToken });
   } catch (error) {
     return jsonError(error);
   }

@@ -23,24 +23,31 @@ function fromBase64Url(input: string): string {
 interface SessionTokenPayload {
   sub: string;
   role?: UserRole;
+  tv?: number;
   iat: number;
   exp: number;
 }
 
+export const REMEMBER_ME_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
 export function issueSessionToken(
   userId: string,
-  options?: number | { role?: UserRole; nowMs?: number }
+  options?: {
+    role?: UserRole;
+    nowMs?: number;
+    tokenVersion?: number;
+    ttlMs?: number;
+  }
 ): string {
-  const nowMs =
-    typeof options === "number" ? options : (options?.nowMs ?? Date.now());
-  const role: UserRole =
-    typeof options === "object" && options?.role === "ADMIN" ? "ADMIN" : "USER";
+  const nowMs = options?.nowMs ?? Date.now();
+  const role: UserRole = options?.role === "ADMIN" ? "ADMIN" : "USER";
 
   const payload: SessionTokenPayload = {
     sub: userId,
     role,
+    tv: options?.tokenVersion ?? 0,
     iat: nowMs,
-    exp: nowMs + SESSION_TTL_MS,
+    exp: nowMs + (options?.ttlMs ?? SESSION_TTL_MS),
   };
   const encodedPayload = toBase64Url(JSON.stringify(payload));
   const sig = crypto
@@ -53,7 +60,7 @@ export function issueSessionToken(
 export function verifySessionToken(
   token: string,
   nowMs = Date.now()
-): { userId: string; role: UserRole } | null {
+): { userId: string; role: UserRole; tokenVersion: number } | null {
   const parts = token.split(".");
   if (parts.length !== 2) return null;
   const [encodedPayload, providedSig] = parts;
@@ -84,6 +91,7 @@ export function verifySessionToken(
     return {
       userId: decoded.sub,
       role: decoded.role === "ADMIN" ? "ADMIN" : "USER",
+      tokenVersion: typeof decoded.tv === "number" ? decoded.tv : 0,
     };
   } catch {
     return null;
@@ -105,15 +113,23 @@ export function readAuthCookieFromRequest(request: Request): string | null {
   return null;
 }
 
-export function buildAuthCookieHeader(token: string, maxAgeSeconds = 86400): string {
+/**
+ * maxAgeSeconds 미지정 시 Max-Age 없는 "세션 쿠키"(브라우저 종료 시 만료)를 발급합니다.
+ */
+export function buildAuthCookieHeader(
+  token: string,
+  maxAgeSeconds?: number
+): string {
   const isProd = process.env.NODE_ENV === "production";
   const attrs = [
     `${SHUTTLE_AUTH_COOKIE}=${encodeURIComponent(token)}`,
     "Path=/",
     "HttpOnly",
     "SameSite=Lax",
-    `Max-Age=${maxAgeSeconds}`,
   ];
+  if (maxAgeSeconds !== undefined) {
+    attrs.push(`Max-Age=${maxAgeSeconds}`);
+  }
   if (isProd) {
     attrs.push("Secure");
   }

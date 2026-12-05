@@ -1,10 +1,6 @@
-import { NextResponse } from "next/server";
+import { buildAuthSuccessResponse } from "@/lib/api/accountSession";
 import { enforceRateLimit } from "@/lib/api/rateLimit";
 import { jsonError, parseJsonBody } from "@/lib/api/response";
-import {
-  buildAuthCookieHeader,
-  issueSessionToken,
-} from "@/lib/api/sessionAuth";
 import { getRoomRepository } from "@/lib/rooms/repository";
 import { loginAccountSchema } from "@/lib/rooms/validation";
 
@@ -22,14 +18,7 @@ export async function POST(request: Request) {
 
     const repo = getRoomRepository();
     const user = await repo.loginWithPassword(input.email, input.password);
-    const token = issueSessionToken(user.userId, { role: user.role });
-
-    const response = NextResponse.json(
-      { ok: true, user, token },
-      { status: 200 }
-    );
-    response.headers.set("Set-Cookie", buildAuthCookieHeader(token));
-    return response;
+    return buildAuthSuccessResponse(user, input.remember, 200);
   } catch (error) {
     return jsonError(error);
   }

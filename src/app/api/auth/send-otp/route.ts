@@ -14,10 +14,10 @@ export async function POST(request: Request) {
       windowMs: 60_000,
     });
     const body = await parseJsonBody(request);
-    const { email } = sendOtpSchema.parse(body);
+    const { email, purpose } = sendOtpSchema.parse(body);
 
     const repo = getRoomRepository();
-    const otp = await repo.issueEmailOtp(email);
+    const otp = await repo.issueEmailOtp(email, purpose);
     const delivery = await sendVerificationOtpEmail(email, otp.code);
 
     return jsonSuccess({

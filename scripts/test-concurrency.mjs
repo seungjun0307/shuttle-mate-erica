@@ -1856,3 +1856,149 @@ test("계정·학교인증(Zero-PII)·OTP 브루트포스 차단 및 관리자 �
   );
   await repo.adminSetUserSuspended(registered.userId, false);
 });
+
+test("계정 고도화: 비밀번호 확인·강도 스키마, 닉네임 중복, 로그인 5회 잠금, 재설정·변경 시 tokenVersion 무효화, 탈퇴 가드", async () => {
+  repo.resetForTesting(false);
+
+  // 1) 스키마: 비밀번호 확인 불일치 / 영문만 사용한 약한 비밀번호 차단
+  const base = {
+    email: "schema01@hanyang.ac.kr",
+    otpCode: "123456",
+    nickname: "스키마테스트",
+  };
+  assert.throws(() =>
+    validation.registerAccountSchema.parse({
+      ...base,
+      password: "Password123",
+      confirmPassword: "Password124",
+    })
+  );
+  assert.throws(() =>
+    validation.registerAccountSchema.parse({
+      ...base,
+      password: "onlyletters",
+      confirmPassword: "onlyletters",
+    })
+  );
+  const okParsed = validation.registerAccountSchema.parse({
+    ...base,
+    password: "Password123",
+    confirmPassword: "Password123",
+  });
+  assert.equal(okParsed.remember, false);
+
+  // 2) 가입 계정 2개 + 닉네임 중복/예약어 차단
+  const registerUser = async (mail, nickname, password) => {
+    const otp = await repo.issueEmailOtp(mail);
+    return repo.registerWithOtp({
+      email: mail,
+      otpCode: otp.code,
+      password,
+      confirmPassword: password,
+      nickname,
+    });
+  };
+  const userA = await registerUser("acc_a@hanyang.ac.kr", "닉네임에이", "PassA12345");
+  assert.equal(userA.tokenVersion, 0);
+  assert.equal(await repo.isNicknameAvailable("닉네임에이"), false);
+  assert.equal(await repo.isNicknameAvailable("닉네임에이".toUpperCase()), false);
+  assert.equal(await repo.isNicknameAvailable("관리자왕"), false);
+  assert.equal(await repo.isNicknameAvailable("새로운닉"), true);
+  await assert.rejects(
+    () => registerUser("acc_b0@hanyang.ac.kr", "닉네임에이", "PassB12345"),
+    (err) => err.code === "ALREADY_REGISTERED"
+  );
+
+  // 3) RESET 용도 OTP: 미가입 이메일은 404
+  await assert.rejects(
+    () => repo.issueEmailOtp("nobody@hanyang.ac.kr", "RESET"),
+    (err) => err.statusCode === 404
+  );
+
+  // 4) 로그인 5회 실패 → 올바른 비밀번호여도 429 잠금
+  for (let i = 0; i < 5; i++) {
+    await assert.rejects(
+      () => repo.loginWithPassword("acc_a@hanyang.ac.kr", "WrongPass999"),
+      (err) => err.statusCode === 401
+    );
+  }
+  await assert.rejects(
+    () => repo.loginWithPassword("acc_a@hanyang.ac.kr", "PassA12345"),
+    (err) => err.code === "RATE_LIMITED" && err.statusCode === 429
+  );
+
+  // 5) 비밀번호 재설정(OTP) → tokenVersion 증가, 잠금 해제, 옛 비밀번호 무효
+  const resetOtp = await repo.issueEmailOtp("acc_a@hanyang.ac.kr", "RESET");
+  await assert.rejects(
+    () => repo.resetPasswordWithOtp("acc_a@hanyang.ac.kr", "000000", "NewPassA12345"),
+    (err) => err.code === "VALIDATION_ERROR"
+  );
+  await repo.resetPasswordWithOtp("acc_a@hanyang.ac.kr", resetOtp.code, "NewPassA12345");
+  const afterReset = await repo.getAuthUserById(userA.userId);
+  assert.equal(afterReset.tokenVersion, 1);
+  await assert.rejects(
+    () => repo.loginWithPassword("acc_a@hanyang.ac.kr", "PassA12345"),
+    (err) => err.statusCode === 401
+  );
+  const relogin = await repo.loginWithPassword("acc_a@hanyang.ac.kr", "NewPassA12345");
+  assert.equal(relogin.tokenVersion, 1);
+
+  // 세션 토큰에 tokenVersion 포함·검증
+  const tv = sessionAuth.verifySessionToken(
+    sessionAuth.issueSessionToken(userA.userId, { tokenVersion: 3 })
+  );
+  assert.equal(tv.tokenVersion, 3);
+
+  // 6) 비밀번호 변경: 현재 비밀번호 오류 401, 성공 시 tokenVersion +1
+  await assert.rejects(
+    () => repo.changePassword(userA.userId, "WrongCurrent1", "ChangedPass123"),
+    (err) => err.statusCode === 401
+  );
+  const changed = await repo.changePassword(userA.userId, "NewPassA12345", "ChangedPass123");
+  assert.equal(changed.tokenVersion, 2);
+
+  // 7) 닉네임 변경이 계정(users)에도 반영 + 중복 닉네임 차단
+  const userB = await registerUser("acc_b@hanyang.ac.kr", "닉네임비", "PassB12345");
+  await assert.rejects(
+    () =>
+      repo.updateUserProfileAtomic({
+        userId: userB.userId,
+        nickname: "닉네임에이",
+        previousNickname: "닉네임비",
+      }),
+    (err) => err.code === "ALREADY_REGISTERED"
+  );
+  await repo.updateUserProfileAtomic({
+    userId: userB.userId,
+    nickname: "닉네임비2",
+    previousNickname: "닉네임비",
+  });
+  assert.equal((await repo.getAuthUserById(userB.userId)).nickname, "닉네임비2");
+
+  // 8) 회원 탈퇴: 비밀번호 오류 401, 활성 방 참여 중 409, 퇴장 후 탈퇴 성공 → 재로그인 불가
+  const room = await repo.createRoom({
+    direction: "toCampus",
+    origin: "한대앞역 2번 출구",
+    destination: "셔틀콕",
+    departureTime: "18:00",
+    memo: "탈퇴 가드 테스트",
+    maxCapacity: 3,
+    estimatedFare: 6000,
+    host: { userId: userB.userId, nickname: "닉네임비2", trustScore: 40 },
+  });
+  await assert.rejects(
+    () => repo.deleteAccount(userB.userId, "WrongPass1"),
+    (err) => err.statusCode === 401
+  );
+  await assert.rejects(
+    () => repo.deleteAccount(userB.userId, "PassB12345"),
+    (err) => err.code === "ALREADY_IN_ACTIVE_ROOM"
+  );
+  await repo.leaveRoomAtomic(room.id, userB.userId);
+  await repo.deleteAccount(userB.userId, "PassB12345");
+  assert.equal(await repo.getAuthUserById(userB.userId), null);
+  await assert.rejects(
+    () => repo.loginWithPassword("acc_b@hanyang.ac.kr", "PassB12345"),
+    (err) => err.statusCode === 401
+  );
+});
