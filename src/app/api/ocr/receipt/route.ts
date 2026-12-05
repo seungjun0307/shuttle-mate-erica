@@ -53,7 +53,8 @@ export async function POST(request: Request) {
     const base64Data = bytes.toString("base64");
 
     const models = [
-      process.env.GEMINI_MODEL?.trim() || "gemini-3-flash-preview",
+      process.env.GEMINI_MODEL?.trim() || "gemini-4-hydrogen",
+      "gemini-3.8-flash",
       "gemini-2.5-flash",
     ];
 
