@@ -96,8 +96,15 @@ export async function POST(request: Request) {
         }
       );
       if (res.ok) {
-        data = (await res.json().catch(() => null)) as typeof data;
-        if (data?.candidates?.[0]) break;
+        const json = (await res.json().catch(() => null)) as {
+          candidates?: Array<{
+            content?: { parts?: Array<{ text?: string }> };
+          }>;
+        } | null;
+        if (json?.candidates?.[0]) {
+          data = json;
+          break;
+        }
       }
     }
 
