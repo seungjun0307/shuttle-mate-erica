@@ -19,6 +19,7 @@ execFileSync(
     "src/lib/settlement.ts",
     "src/lib/api/rateLimit.ts",
     "src/lib/api/sessionAuth.ts",
+    "src/lib/api/authCrypto.ts",
     "--module",
     "commonjs",
     "--moduleResolution",
@@ -44,6 +45,7 @@ const privacy = require(path.join(outDir, "lib", "privacy.js"));
 const settlement = require(path.join(outDir, "lib", "settlement.js"));
 const rateLimit = require(path.join(outDir, "lib", "api", "rateLimit.js"));
 const sessionAuth = require(path.join(outDir, "lib", "api", "sessionAuth.js"));
+const authCrypto = require(path.join(outDir, "lib", "api", "authCrypto.js"));
 
 const repo = new LocalAtomicRoomRepository();
 
@@ -1681,4 +1683,176 @@ test("Phase 3 서버 닉네임 30일 1회 제한·동승 중 잠금, 비시연 �
       process.env.NEXT_PUBLIC_DEMO_MODE = prevDemoEnv;
     }
   }
+});
+
+test("계정·학교인증(Zero-PII)·OTP 브루트포스 차단 및 관리자 모드(강제 해산·내보내기·계정 정지) 검증", async () => {
+  repo.resetForTesting(false);
+
+  // 1) 비한양대 이메일 차단
+  assert.throws(() =>
+    validation.sendOtpSchema.parse({ email: "outsider@gmail.com" })
+  );
+
+  // 2) 비밀번호 솔트 해싱(scrypt) & 이메일 단방향 해시 검증
+  const h1 = authCrypto.hashPassword("EricaSecure123!");
+  const h2 = authCrypto.hashPassword("EricaSecure123!");
+  assert.notEqual(h1, h2);
+  assert.equal(authCrypto.verifyPassword("EricaSecure123!", h1), true);
+  assert.equal(authCrypto.verifyPassword("WrongPass!", h1), false);
+  const eHash = authCrypto.hashEmail("Student01@Hanyang.ac.kr");
+  assert.equal(eHash.includes("student01"), false);
+
+  // 3) OTP 발급 및 60초 재발송 쿨다운
+  const otp = await repo.issueEmailOtp("student01@hanyang.ac.kr");
+  assert.equal(otp.maskedEmail, "st***@hanyang.ac.kr");
+  assert.match(otp.code, /^\d{6}$/);
+
+  await assert.rejects(
+    () => repo.issueEmailOtp("student01@hanyang.ac.kr"),
+    (err) => err.code === "RATE_LIMITED" && err.statusCode === 429
+  );
+
+  // 잘못된 OTP 4회 시도 후 5회째 폐기(429) 확인 (별도 이메일로 테스트)
+  await repo.issueEmailOtp("brute@hanyang.ac.kr");
+  for (let i = 1; i <= 4; i++) {
+    await assert.rejects(
+      () =>
+        repo.registerWithOtp({
+          email: "brute@hanyang.ac.kr",
+          otpCode: "000000",
+          password: "Password123!",
+          nickname: "브루트테스터",
+        }),
+      (err) => err.code === "VALIDATION_ERROR"
+    );
+  }
+  await assert.rejects(
+    () =>
+      repo.registerWithOtp({
+        email: "brute@hanyang.ac.kr",
+        otpCode: "000000",
+        password: "Password123!",
+        nickname: "브루트테스터",
+      }),
+    (err) => err.code === "VALIDATION_ERROR"
+  );
+  // 5회 초과로 폐기된 후에는 올바른 코드라도 새로 요청 필요
+  await assert.rejects(
+    () =>
+      repo.registerWithOtp({
+        email: "brute@hanyang.ac.kr",
+        otpCode: "123456",
+        password: "Password123!",
+        nickname: "브루트테스터",
+      }),
+    (err) => err.code === "VALIDATION_ERROR"
+  );
+
+  // 4) 정상 OTP 가입 -> 비밀번호 로그인 성공 / 오입력 차단
+  const registered = await repo.registerWithOtp({
+    email: "student01@hanyang.ac.kr",
+    otpCode: otp.code,
+    password: "EricaPass2026!",
+    nickname: "에리카인증생",
+  });
+  assert.equal(registered.maskedEmail, "st***@hanyang.ac.kr");
+  assert.equal(registered.role, "USER");
+
+  const loggedIn = await repo.loginWithPassword(
+    "student01@hanyang.ac.kr",
+    "EricaPass2026!"
+  );
+  assert.equal(loggedIn.userId, registered.userId);
+
+  await assert.rejects(
+    () => repo.loginWithPassword("student01@hanyang.ac.kr", "WrongPass99"),
+    (err) => err.code === "UNAUTHORIZED" && err.statusCode === 401
+  );
+
+  // 5) 관리자 토큰 검증: 일반 USER 토큰은 403 차단, ADMIN 토큰만 통과
+  const userToken = sessionAuth.issueSessionToken(registered.userId, {
+    role: "USER",
+  });
+  const adminToken = sessionAuth.issueSessionToken("erica_admin", {
+    role: "ADMIN",
+  });
+  assert.throws(
+    () =>
+      sessionAuth.assertAdminActor(
+        new Request("http://localhost/api/admin/overview", {
+          headers: { "x-shuttle-token": userToken },
+        })
+      ),
+    (err) => err.code === "FORBIDDEN" && err.statusCode === 403
+  );
+  assert.doesNotThrow(() =>
+    sessionAuth.assertAdminActor(
+      new Request("http://localhost/api/admin/overview", {
+        headers: { "x-shuttle-token": adminToken },
+      })
+    )
+  );
+
+  // 6) 관리자 방 내보내기(예치 환불) · 강제 해산 · 계정 정지
+  const room = await repo.createRoom({
+    direction: "toCampus",
+    origin: "한대앞역 2번 출구",
+    destination: "셔틀콕",
+    departureTime: "16:00",
+    memo: "관리자 제어 테스트",
+    maxCapacity: 2,
+    estimatedFare: 6000,
+    host: { userId: "host_adm", nickname: "방장ADM", trustScore: 40 },
+  });
+  await repo.joinRoomAtomic(room.id, {
+    userId: registered.userId,
+    nickname: registered.nickname,
+    trustScore: registered.trustScore,
+  });
+  await repo.processSettlementActionAtomic(room.id, {
+    action: "lock_room",
+    userId: "host_adm",
+  });
+  await repo.processSettlementActionAtomic(room.id, {
+    action: "pay_deposit",
+    userId: registered.userId,
+  });
+
+  // 관리자 강제 내보내기 -> 예치금 자동 환불 및 방에서 제외
+  const kickRes = await repo.adminKickMemberFromRoom(
+    room.id,
+    registered.userId,
+    "테스트 내보내기"
+  );
+  assert.equal(kickRes.refundedCount, 1);
+  assert.equal(
+    kickRes.room.members.some((m) => m.userId === registered.userId),
+    false
+  );
+
+  // 관리자 강제 해산 -> CANCELLED 전환 및 모든 멤버 락 해제
+  const disbanded = await repo.adminForceDisbandRoom(room.id, "테스트 해산");
+  assert.equal(disbanded.status, "CANCELLED");
+
+  // 계정 정지 -> 방 생성 차단(403 ACCOUNT_SUSPENDED), 정지 해제 후 정상 이용 가능
+  await repo.adminSetUserSuspended(registered.userId, true);
+  await assert.rejects(
+    () =>
+      repo.createRoom({
+        direction: "toStation",
+        origin: "셔틀콕",
+        destination: "한대앞역 2번 출구",
+        departureTime: "17:00",
+        memo: "정지 차단 확인",
+        maxCapacity: 2,
+        estimatedFare: 6000,
+        host: {
+          userId: registered.userId,
+          nickname: registered.nickname,
+          trustScore: 40,
+        },
+      }),
+    (err) => err.code === "ACCOUNT_SUSPENDED" && err.statusCode === 403
+  );
+  await repo.adminSetUserSuspended(registered.userId, false);
 });

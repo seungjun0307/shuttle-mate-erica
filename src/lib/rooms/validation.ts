@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isHanyangEmail } from "../privacy";
 
 const TIME_PATTERN = /^([01]\d|2[0-3]):([0-5]\d)$/;
 const ROOM_ID_PATTERN = /^[a-zA-Z0-9_-]{4,40}$/;
@@ -372,3 +373,76 @@ export type UpdateProfileInput = z.infer<typeof updateProfileSchema>;
 export type DemoFillCandidatesInput = z.infer<typeof demoFillCandidatesSchema>;
 export type SettlementActionInput = z.infer<typeof settlementActionSchema>;
 export type ListRoomsQuery = z.infer<typeof listRoomsQuerySchema>;
+
+const hanyangEmailSchema = z
+  .string()
+  .trim()
+  .email("올바른 이메일 형식을 입력해 주세요.")
+  .refine(isHanyangEmail, {
+    message: "한양대학교 학교 이메일(@hanyang.ac.kr)만 인증할 수 있습니다.",
+  });
+
+export const sendOtpSchema = z
+  .object({
+    email: hanyangEmailSchema,
+  })
+  .strict();
+
+export const registerAccountSchema = z
+  .object({
+    email: hanyangEmailSchema,
+    otpCode: z
+      .string()
+      .trim()
+      .regex(/^\d{6}$/, "6자리 숫자 인증번호를 입력해 주세요."),
+    password: z
+      .string()
+      .min(8, "비밀번호는 최소 8자 이상이어야 합니다.")
+      .max(64, "비밀번호는 최대 64자까지 입력할 수 있습니다."),
+    nickname: nicknameSchema,
+  })
+  .strict();
+
+export const loginAccountSchema = z
+  .object({
+    email: z.string().trim().email("올바른 이메일 형식을 입력해 주세요."),
+    password: z
+      .string()
+      .min(1, "비밀번호를 입력해 주세요.")
+      .max(64, "비밀번호는 최대 64자 이하입니다."),
+  })
+  .strict();
+
+export const adminLoginSchema = z
+  .object({
+    passkey: z
+      .string()
+      .trim()
+      .min(4, "관리자 인증 키를 4자 이상 입력해 주세요.")
+      .max(64, "관리자 인증 키가 너무 깁니다."),
+  })
+  .strict();
+
+export const adminDisbandRoomSchema = z
+  .object({
+    reason: safeText(2, 80, "관리자 해산 사유").optional(),
+  })
+  .strict();
+
+export const adminKickMemberSchema = z
+  .object({
+    targetUserId: userIdSchema,
+    reason: safeText(2, 80, "관리자 조치 사유").optional(),
+  })
+  .strict();
+
+export const adminSuspendUserSchema = z
+  .object({
+    suspended: z.boolean(),
+  })
+  .strict();
+
+export type SendOtpInput = z.infer<typeof sendOtpSchema>;
+export type RegisterAccountInput = z.infer<typeof registerAccountSchema>;
+export type LoginAccountInput = z.infer<typeof loginAccountSchema>;
+export type AdminLoginInput = z.infer<typeof adminLoginSchema>;

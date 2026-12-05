@@ -31,7 +31,7 @@ function readStoredToken(userId: string): string | null {
   }
 }
 
-function saveStoredToken(userId: string, token: string): void {
+export function saveClientSessionToken(userId: string, token: string): void {
   inMemoryToken = { userId, token };
   if (typeof window === "undefined") return;
   try {
@@ -42,6 +42,20 @@ function saveStoredToken(userId: string, token: string): void {
   } catch {
     // sessionStorage 차단 시 메모리 캐시만 유지
   }
+}
+
+export function clearClientSessionToken(): void {
+  inMemoryToken = null;
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+  } catch {
+    // 무시
+  }
+}
+
+function saveStoredToken(userId: string, token: string): void {
+  saveClientSessionToken(userId, token);
 }
 
 export async function ensureSessionToken(

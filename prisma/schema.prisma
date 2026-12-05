@@ -192,3 +192,43 @@ model Room {
   @@index([status, direction, createdAt])
   @@map("rooms")
 }
+
+enum UserRole {
+  USER
+  ADMIN
+}
+
+enum AccountStatus {
+  ACTIVE
+  SUSPENDED
+}
+
+// 정식 한양대 ERICA 인증 계정 (원문 이메일 미보관: 단방향 emailHash + 마스킹 문자열 + scrypt 비밀번호 해시만 저장)
+model User {
+  id           String        @id @default(auto()) @map("_id") @db.ObjectId
+  userId       String        @unique
+  emailHash    String        @unique
+  maskedEmail  String
+  nickname     String
+  passwordHash String
+  role         UserRole      @default(USER)
+  status       AccountStatus @default(ACTIVE)
+  verifiedAt   DateTime
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+
+  @@map("users")
+}
+
+// @hanyang.ac.kr 이메일 OTP 임시 검증 원장 (평문 OTP 미보관: 해시 + 5분 만료 + 5회 시도 제한)
+model EmailOtp {
+  id         String   @id @default(auto()) @map("_id") @db.ObjectId
+  emailHash  String   @unique
+  otpHash    String
+  attempts   Int      @default(0)
+  expiresAt  DateTime
+  lastSentAt DateTime
+  createdAt  DateTime @default(now())
+
+  @@map("email_otps")
+}

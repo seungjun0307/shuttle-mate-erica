@@ -1,5 +1,14 @@
 import crypto from "node:crypto";
 import type { Prisma } from "@prisma/client";
+import {
+  generateOtpCode,
+  hashEmail,
+  hashOtpCode,
+  hashPassword,
+  verifyOtpCode,
+  verifyPassword,
+} from "../api/authCrypto";
+import { maskEmail } from "../privacy";
 import { getPrismaClient, isMongoConfigured } from "../prisma";
 import {
   calculateFinalSettlement,
@@ -20,6 +29,9 @@ import {
 } from "../settlement";
 import {
   RoomDomainError,
+  type AdminOverviewDTO,
+  type AdminUserSummaryDTO,
+  type AuthUserDTO,
   type JoinRoomResult,
   type LeaveRoomResult,
   type MemberRole,
@@ -53,6 +65,7 @@ import type {
   DemoFillCandidatesInput,
   JoinRoomInput,
   QuickMatchInput,
+  RegisterAccountInput,
   SettlementActionInput,
   UpdateProfileInput,
   UpdateRoomPatchInput,
@@ -115,9 +128,30 @@ export interface RoomRepository {
   updateUserProfileAtomic(
     input: UpdateProfileInput
   ): Promise<UserProfileMetaDTO>;
+  issueEmailOtp(
+    email: string
+  ): Promise<{ maskedEmail: string; expiresAt: string; code: string }>;
+  registerWithOtp(input: RegisterAccountInput): Promise<AuthUserDTO>;
+  loginWithPassword(email: string, password: string): Promise<AuthUserDTO>;
+  getAuthUserById(userId: string): Promise<AuthUserDTO | null>;
+  adminListOverview(): Promise<AdminOverviewDTO>;
+  adminForceDisbandRoom(roomId: string, reason?: string): Promise<RoomDTO>;
+  adminKickMemberFromRoom(
+    roomId: string,
+    targetUserId: string,
+    reason?: string
+  ): Promise<{ room: RoomDTO; cancelled: boolean; refundedCount: number }>;
+  adminSetUserSuspended(
+    targetUserId: string,
+    suspended: boolean
+  ): Promise<AdminUserSummaryDTO>;
 }
 
 const OBJECT_ID_PATTERN = /^[a-fA-F0-9]{24}$/;
+const OTP_TTL_MS = 5 * 60 * 1000;
+const OTP_RESEND_COOLDOWN_MS = 60 * 1000;
+const OTP_MAX_ATTEMPTS = 5;
+const ACCOUNT_BASE_TRUST = 40;
 
 /** 학우 1인이 누적할 수 있는 신뢰점수 가산·감산 한도 (기본 점수 + bonus ∈ [0, 100]) */
 export const MAX_TRUST_BONUS = 60;
@@ -2727,7 +2761,23 @@ class MongoPrismaRoomRepository implements RoomRepository {
     }
   }
 
+  private async ensureUserNotSuspended(userId: string): Promise<void> {
+    const prisma = getPrismaClient();
+    const acc = await prisma.user.findUnique({
+      where: { userId },
+      select: { status: true },
+    });
+    if (acc?.status === "SUSPENDED") {
+      throw new RoomDomainError(
+        "ACCOUNT_SUSPENDED",
+        "운영 정책 위반으로 이용이 정지된 계정입니다. 관리자에게 문의해 주세요.",
+        403
+      );
+    }
+  }
+
   async createRoom(input: CreateRoomInput): Promise<RoomDTO> {
+    await this.ensureUserNotSuspended(input.host.userId);
     await this.ensureNoActiveRoom(input.host.userId);
     const pendingRoomId = `pending-${crypto.randomBytes(6).toString("hex")}`;
     await this.acquireUserActiveLock(input.host.userId, pendingRoomId);
@@ -2797,6 +2847,7 @@ class MongoPrismaRoomRepository implements RoomRepository {
       );
     }
 
+    await this.ensureUserNotSuspended(input.userId);
     await this.ensureNoActiveRoom(input.userId, roomId);
     await this.acquireUserActiveLock(input.userId, roomId);
 
@@ -3964,11 +4015,514 @@ class MongoPrismaRoomRepository implements RoomRepository {
       bonus: row.bonus,
     };
   }
+
+  private mapPrismaUserToAuthDTO(
+    user: {
+      userId: string;
+      nickname: string;
+      maskedEmail: string;
+      role: "USER" | "ADMIN";
+      status: "ACTIVE" | "SUSPENDED";
+      verifiedAt: Date;
+    },
+    bonus: number
+  ): AuthUserDTO {
+    const trustScore = Math.max(
+      0,
+      Math.min(100, ACCOUNT_BASE_TRUST + bonus)
+    );
+    return {
+      userId: user.userId,
+      nickname: user.nickname,
+      maskedEmail: user.maskedEmail,
+      role: user.role,
+      status: user.status,
+      verified: true,
+      bonus,
+      baseTrustScore: ACCOUNT_BASE_TRUST,
+      trustScore,
+      verifiedAt: user.verifiedAt.toISOString(),
+    };
+  }
+
+  async issueEmailOtp(
+    email: string
+  ): Promise<{ maskedEmail: string; expiresAt: string; code: string }> {
+    const prisma = getPrismaClient();
+    const emailHash = hashEmail(email);
+    const maskedEmail = maskEmail(email);
+
+    const existingUser = await prisma.user.findUnique({
+      where: { emailHash },
+      select: { id: true },
+    });
+    if (existingUser) {
+      throw new RoomDomainError(
+        "ALREADY_REGISTERED",
+        "이미 가입된 한양대 이메일입니다. 로그인 탭에서 로그인해 주세요.",
+        409
+      );
+    }
+
+    const nowMs = Date.now();
+    const existingOtp = await prisma.emailOtp.findUnique({
+      where: { emailHash },
+    });
+    if (
+      existingOtp &&
+      nowMs - existingOtp.lastSentAt.getTime() < OTP_RESEND_COOLDOWN_MS
+    ) {
+      const waitSec = Math.ceil(
+        (OTP_RESEND_COOLDOWN_MS - (nowMs - existingOtp.lastSentAt.getTime())) /
+          1000
+      );
+      throw new RoomDomainError(
+        "RATE_LIMITED",
+        `인증번호는 ${waitSec}초 후에 다시 요청할 수 있습니다.`,
+        429
+      );
+    }
+
+    const code = generateOtpCode();
+    const otpHash = hashOtpCode(emailHash, code);
+    const nowDate = new Date(nowMs);
+    const expiresAt = new Date(nowMs + OTP_TTL_MS);
+
+    await prisma.emailOtp.upsert({
+      where: { emailHash },
+      create: {
+        emailHash,
+        otpHash,
+        attempts: 0,
+        expiresAt,
+        lastSentAt: nowDate,
+      },
+      update: {
+        otpHash,
+        attempts: 0,
+        expiresAt,
+        lastSentAt: nowDate,
+      },
+    });
+
+    return { maskedEmail, expiresAt: expiresAt.toISOString(), code };
+  }
+
+  async registerWithOtp(input: RegisterAccountInput): Promise<AuthUserDTO> {
+    const prisma = getPrismaClient();
+    const emailHash = hashEmail(input.email);
+    const maskedEmail = maskEmail(input.email);
+
+    const existingUser = await prisma.user.findUnique({
+      where: { emailHash },
+      select: { id: true },
+    });
+    if (existingUser) {
+      throw new RoomDomainError(
+        "ALREADY_REGISTERED",
+        "이미 가입된 한양대 이메일입니다. 로그인해 주세요.",
+        409
+      );
+    }
+
+    const otpRecord = await prisma.emailOtp.findUnique({
+      where: { emailHash },
+    });
+    if (!otpRecord) {
+      throw new RoomDomainError(
+        "VALIDATION_ERROR",
+        "먼저 이메일 인증번호를 요청해 주세요.",
+        400
+      );
+    }
+    if (Date.now() > otpRecord.expiresAt.getTime()) {
+      await prisma.emailOtp.delete({ where: { emailHash } }).catch(() => {});
+      throw new RoomDomainError(
+        "VALIDATION_ERROR",
+        "인증번호 유효시간(5분)이 만료되었습니다. 새 인증번호를 발급받아 주세요.",
+        400
+      );
+    }
+    if (otpRecord.attempts >= OTP_MAX_ATTEMPTS) {
+      await prisma.emailOtp.delete({ where: { emailHash } }).catch(() => {});
+      throw new RoomDomainError(
+        "RATE_LIMITED",
+        "인증번호 시도 횟수(5회)를 초과하여 폐기되었습니다. 다시 요청해 주세요.",
+        429
+      );
+    }
+
+    if (!verifyOtpCode(emailHash, input.otpCode, otpRecord.otpHash)) {
+      const nextAttempts = otpRecord.attempts + 1;
+      if (nextAttempts >= OTP_MAX_ATTEMPTS) {
+        await prisma.emailOtp.delete({ where: { emailHash } }).catch(() => {});
+      } else {
+        await prisma.emailOtp.update({
+          where: { emailHash },
+          data: { attempts: nextAttempts },
+        });
+      }
+      throw new RoomDomainError(
+        "VALIDATION_ERROR",
+        `인증번호가 일치하지 않습니다. (${nextAttempts}/${OTP_MAX_ATTEMPTS}회)`,
+        400
+      );
+    }
+
+    const nowDate = new Date();
+    const userId = `u_${crypto.randomBytes(6).toString("hex")}`;
+    const passwordHash = hashPassword(input.password);
+
+    const created = await prisma.user.create({
+      data: {
+        userId,
+        emailHash,
+        maskedEmail,
+        nickname: input.nickname,
+        passwordHash,
+        role: "USER",
+        status: "ACTIVE",
+        verifiedAt: nowDate,
+      },
+    });
+
+    await prisma.userTrust.upsert({
+      where: { userId },
+      create: {
+        userId,
+        bonus: 0,
+        nickname: input.nickname,
+        nicknameChangedAt: null,
+      },
+      update: { nickname: input.nickname },
+    });
+    await prisma.emailOtp.delete({ where: { emailHash } }).catch(() => {});
+
+    return this.mapPrismaUserToAuthDTO(created, 0);
+  }
+
+  async loginWithPassword(
+    email: string,
+    password: string
+  ): Promise<AuthUserDTO> {
+    const prisma = getPrismaClient();
+    const emailHash = hashEmail(email);
+    const user = await prisma.user.findUnique({ where: { emailHash } });
+    if (!user || !verifyPassword(password, user.passwordHash)) {
+      throw new RoomDomainError(
+        "UNAUTHORIZED",
+        "이메일 또는 비밀번호가 올바르지 않습니다.",
+        401
+      );
+    }
+    if (user.status === "SUSPENDED") {
+      throw new RoomDomainError(
+        "ACCOUNT_SUSPENDED",
+        "운영 정책 위반으로 이용이 정지된 계정입니다. 관리자에게 문의해 주세요.",
+        403
+      );
+    }
+    const bonus = await this.getUserTrustBonus(user.userId);
+    return this.mapPrismaUserToAuthDTO(user, bonus);
+  }
+
+  async getAuthUserById(userId: string): Promise<AuthUserDTO | null> {
+    const prisma = getPrismaClient();
+    const user = await prisma.user.findUnique({ where: { userId } });
+    if (!user) return null;
+    const bonus = await this.getUserTrustBonus(user.userId);
+    return this.mapPrismaUserToAuthDTO(user, bonus);
+  }
+
+  async adminListOverview(): Promise<AdminOverviewDTO> {
+    await this.expireStaleRooms();
+    const prisma = getPrismaClient();
+    const [roomRows, userRows, trustRows] = await Promise.all([
+      prisma.room.findMany({
+        orderBy: { updatedAt: "desc" },
+        take: 40,
+      }),
+      prisma.user.findMany({
+        orderBy: { createdAt: "desc" },
+        take: 60,
+      }),
+      prisma.userTrust.findMany({ take: 100 }),
+    ]);
+
+    const bonusMap = new Map(trustRows.map((t) => [t.userId, t.bonus]));
+    return {
+      rooms: roomRows.map(mapPrismaRoom),
+      users: userRows.map((u) => ({
+        userId: u.userId,
+        nickname: u.nickname,
+        maskedEmail: u.maskedEmail,
+        role: u.role,
+        status: u.status,
+        bonus: bonusMap.get(u.userId) ?? 0,
+        verifiedAt: u.verifiedAt.toISOString(),
+      })),
+    };
+  }
+
+  async adminForceDisbandRoom(roomId: string, reason?: string): Promise<RoomDTO> {
+    const existing = await this.getRoomById(roomId);
+    if (!existing) {
+      throw new RoomDomainError(
+        "ROOM_NOT_FOUND",
+        "존재하지 않는 동승 방입니다.",
+        404
+      );
+    }
+    if (existing.status === "COMPLETED" || existing.status === "CANCELLED") {
+      throw new RoomDomainError(
+        "SETTLEMENT_LOCKED",
+        "이미 완료되었거나 해산된 택시팟입니다.",
+        409
+      );
+    }
+
+    const prisma = getPrismaClient();
+    const nowDate = new Date();
+    const nowIso = nowDate.toISOString();
+    const noticeReason =
+      reason?.trim() || "관리자 직권으로 동승팟이 강제 해산되었습니다.";
+
+    let nextSettlement = existing.settlement;
+    if (nextSettlement) {
+      const heldBefore = getHeldDeposits(nextSettlement.deposits);
+      const nextDeposits =
+        heldBefore.length > 0
+          ? refundAllHeldDeposits(
+              nextSettlement.deposits,
+              `관리자 강제 해산 · 예치금 100% 자동 환불`,
+              nowIso
+            ).nextDeposits
+          : nextSettlement.deposits;
+      nextSettlement = {
+        ...nextSettlement,
+        stage: "IDLE",
+        lockedMemberCount: 0,
+        requiredPayerIds: [],
+        paidUserIds: [],
+        deposits: nextDeposits,
+        collectedEscrowAmount: 0,
+        virtualCardLast4: null,
+        virtualCardExpiresAt: null,
+        depositDeadlineAt: null,
+        settlementDeadlineAt: null,
+        lastEventNotice: noticeReason,
+        updatedAt: nowIso,
+      };
+    }
+
+    const sysMsg = createSystemMessage(`[관리자 조치] ${noticeReason}`, nowIso);
+    const updated = await prisma.room.update({
+      where: { id: roomId },
+      data: {
+        status: "CANCELLED",
+        recruitExpiresAt: null,
+        boardingConfirmedAt: null,
+        cancelVotes: [],
+        cancelledReason: `[관리자 조치] ${noticeReason}`,
+        archiveExpiresAt: computeArchiveExpiresAt("CANCELLED", nowDate.getTime()),
+        settlement: toPrismaSettlementInput(nextSettlement),
+        messages: [...existing.messages, sysMsg].slice(-50).map((msg) => ({
+          id: msg.id,
+          userId: msg.userId,
+          nickname: msg.nickname,
+          content: msg.content,
+          createdAt: new Date(msg.createdAt),
+        })),
+      },
+    });
+
+    await this.releaseRoomMemberLocks(roomId);
+    return mapPrismaRoom(updated);
+  }
+
+  async adminKickMemberFromRoom(
+    roomId: string,
+    targetUserId: string,
+    reason?: string
+  ): Promise<{ room: RoomDTO; cancelled: boolean; refundedCount: number }> {
+    const existing = await this.getRoomById(roomId);
+    if (!existing) {
+      throw new RoomDomainError(
+        "ROOM_NOT_FOUND",
+        "존재하지 않는 동승 방입니다.",
+        404
+      );
+    }
+    const targetMember = existing.members.find((m) => m.userId === targetUserId);
+    if (!targetMember) {
+      throw new RoomDomainError(
+        "NOT_A_MEMBER",
+        "해당 사용자는 이 택시팟에 참여하고 있지 않습니다.",
+        404
+      );
+    }
+    if (existing.status === "COMPLETED" || existing.status === "CANCELLED") {
+      throw new RoomDomainError(
+        "SETTLEMENT_LOCKED",
+        "이미 종료된 택시팟에서는 인원을 내보낼 수 없습니다.",
+        409
+      );
+    }
+
+    const prisma = getPrismaClient();
+    const nowDate = new Date();
+    const nowIso = nowDate.toISOString();
+    const reasonText = reason?.trim() || "운영 기준 위반으로 내보내기 처리됨";
+    const remainingMembers = existing.members.filter(
+      (m) => m.userId !== targetUserId
+    );
+    const wasHost = existing.hostId === targetUserId;
+
+    let refundedCount = 0;
+    let nextSettlement = existing.settlement;
+    const heldBefore = getHeldDeposits(nextSettlement?.deposits ?? []);
+    if (heldBefore.length > 0 && nextSettlement) {
+      const rollback = refundAllHeldDeposits(
+        nextSettlement.deposits,
+        `관리자 퇴장 조치 · 예치금 100% 자동 환불`,
+        nowIso
+      );
+      refundedCount = rollback.refundedCount;
+      nextSettlement = {
+        ...nextSettlement,
+        stage: "IDLE",
+        lockedMemberCount: 0,
+        requiredPayerIds: [],
+        paidUserIds: [],
+        deposits: rollback.nextDeposits,
+        collectedEscrowAmount: 0,
+        virtualCardLast4: null,
+        virtualCardExpiresAt: null,
+        depositDeadlineAt: null,
+        settlementDeadlineAt: null,
+        lastEventNotice: `관리자 조치(${targetMember.nickname}님 제외)로 예치금 ${refundedCount}건이 자동 환불되었습니다.`,
+        updatedAt: nowIso,
+      };
+    } else if (nextSettlement) {
+      nextSettlement = {
+        ...nextSettlement,
+        stage: "IDLE",
+        lockedMemberCount: 0,
+        requiredPayerIds: [],
+        paidUserIds: [],
+        collectedEscrowAmount: 0,
+        updatedAt: nowIso,
+      };
+    }
+
+    const cancelled = remainingMembers.length === 0;
+    const nextHostId = remainingMembers[0]?.userId ?? existing.hostId;
+    const nextMembers = remainingMembers.map((m, idx) => ({
+      userId: m.userId,
+      nickname: m.nickname,
+      role: (wasHost && idx === 0 ? "HOST" : m.role) as MemberRole,
+      trustScore: m.trustScore,
+      joinedAt: new Date(m.joinedAt),
+    }));
+
+    const sysMsg = createSystemMessage(
+      `[관리자 조치] ${targetMember.nickname}님이 방에서 제외되었습니다. (${reasonText})`,
+      nowIso
+    );
+
+    const updated = await prisma.room.update({
+      where: { id: roomId },
+      data: {
+        hostId: nextHostId,
+        currentCount: remainingMembers.length,
+        status: cancelled ? "CANCELLED" : "RECRUITING",
+        recruitExpiresAt: cancelled
+          ? null
+          : existing.recruitExpiresAt
+            ? new Date(existing.recruitExpiresAt)
+            : null,
+        boardingConfirmedAt: null,
+        cancelVotes: existing.cancelVotes.filter((id) => id !== targetUserId),
+        cancelledReason: cancelled
+          ? "관리자 조치로 마지막 참여자가 제외되어 택시팟이 종료되었습니다."
+          : null,
+        archiveExpiresAt: cancelled
+          ? computeArchiveExpiresAt("CANCELLED", nowDate.getTime())
+          : null,
+        members: nextMembers,
+        settlement: toPrismaSettlementInput(nextSettlement),
+        messages: [...existing.messages, sysMsg].slice(-50).map((msg) => ({
+          id: msg.id,
+          userId: msg.userId,
+          nickname: msg.nickname,
+          content: msg.content,
+          createdAt: new Date(msg.createdAt),
+        })),
+      },
+    });
+
+    await this.releaseUserActiveLock(targetUserId, roomId);
+    return {
+      room: mapPrismaRoom(updated),
+      cancelled,
+      refundedCount,
+    };
+  }
+
+  async adminSetUserSuspended(
+    targetUserId: string,
+    suspended: boolean
+  ): Promise<AdminUserSummaryDTO> {
+    const prisma = getPrismaClient();
+    const existing = await prisma.user.findUnique({
+      where: { userId: targetUserId },
+    });
+    if (!existing) {
+      throw new RoomDomainError(
+        "ROOM_NOT_FOUND",
+        "해당 계정을 찾을 수 없습니다.",
+        404
+      );
+    }
+    const updated = await prisma.user.update({
+      where: { userId: targetUserId },
+      data: { status: suspended ? "SUSPENDED" : "ACTIVE" },
+    });
+    const bonus = await this.getUserTrustBonus(targetUserId);
+    return {
+      userId: updated.userId,
+      nickname: updated.nickname,
+      maskedEmail: updated.maskedEmail,
+      role: updated.role,
+      status: updated.status,
+      bonus,
+      verifiedAt: updated.verifiedAt.toISOString(),
+    };
+  }
 }
 
 // ============================================================================
 // 2. 로컬 원자적 뮤텍스 리포지토리 (DATABASE_URL 미설정 시 자동 폴백 & 스트레스 테스트)
 // ============================================================================
+
+interface LocalUserRecord {
+  userId: string;
+  emailHash: string;
+  maskedEmail: string;
+  nickname: string;
+  passwordHash: string;
+  role: "USER" | "ADMIN";
+  status: "ACTIVE" | "SUSPENDED";
+  verifiedAt: string;
+}
+
+interface LocalOtpRecord {
+  emailHash: string;
+  otpHash: string;
+  attempts: number;
+  expiresAtMs: number;
+  lastSentAtMs: number;
+}
 
 interface LocalStoreState {
   rooms: Map<string, RoomDTO>;
@@ -3982,6 +4536,9 @@ interface LocalStoreState {
   >;
   dailyReviewMeta?: Map<string, { date: string; count: number }>;
   pairReviewLog?: Map<string, number>;
+  usersByUserId?: Map<string, LocalUserRecord>;
+  usersByEmailHash?: Map<string, LocalUserRecord>;
+  emailOtps?: Map<string, LocalOtpRecord>;
   seeded: boolean;
 }
 
@@ -4003,6 +4560,9 @@ function getLocalStoreState(): LocalStoreState {
       >(),
       dailyReviewMeta: new Map<string, { date: string; count: number }>(),
       pairReviewLog: new Map<string, number>(),
+      usersByUserId: new Map<string, LocalUserRecord>(),
+      usersByEmailHash: new Map<string, LocalUserRecord>(),
+      emailOtps: new Map<string, LocalOtpRecord>(),
       seeded: false,
     };
   }
@@ -4181,6 +4741,15 @@ export class LocalAtomicRoomRepository implements RoomRepository {
     if (!state.pairReviewLog) {
       state.pairReviewLog = new Map<string, number>();
     }
+    if (!state.usersByUserId) {
+      state.usersByUserId = new Map<string, LocalUserRecord>();
+    }
+    if (!state.usersByEmailHash) {
+      state.usersByEmailHash = new Map<string, LocalUserRecord>();
+    }
+    if (!state.emailOtps) {
+      state.emailOtps = new Map<string, LocalOtpRecord>();
+    }
     if (!state.seeded) {
       for (const room of createSeedRooms()) {
         state.rooms.set(room.id, room);
@@ -4261,6 +4830,9 @@ export class LocalAtomicRoomRepository implements RoomRepository {
     >();
     state.dailyReviewMeta = new Map<string, { date: string; count: number }>();
     state.pairReviewLog = new Map<string, number>();
+    state.usersByUserId = new Map<string, LocalUserRecord>();
+    state.usersByEmailHash = new Map<string, LocalUserRecord>();
+    state.emailOtps = new Map<string, LocalOtpRecord>();
     state.seeded = true;
     if (seed) {
       for (const room of createSeedRooms()) {
@@ -4427,8 +4999,21 @@ export class LocalAtomicRoomRepository implements RoomRepository {
     }
   }
 
+  private ensureUserNotSuspendedLocal(userId: string): void {
+    const state = this.ensureSeeded();
+    const acc = state.usersByUserId!.get(userId);
+    if (acc?.status === "SUSPENDED") {
+      throw new RoomDomainError(
+        "ACCOUNT_SUSPENDED",
+        "운영 정책 위반으로 이용이 정지된 계정입니다. 관리자에게 문의해 주세요.",
+        403
+      );
+    }
+  }
+
   async createRoom(input: CreateRoomInput): Promise<RoomDTO> {
     return this.withUserLock(input.host.userId, async () => {
+      this.ensureUserNotSuspendedLocal(input.host.userId);
       this.ensureNoActiveRoom(input.host.userId);
       const state = this.ensureSeeded();
       if (state.userActiveLocks?.has(input.host.userId)) {
@@ -4528,6 +5113,7 @@ export class LocalAtomicRoomRepository implements RoomRepository {
           );
         }
 
+        this.ensureUserNotSuspendedLocal(input.userId);
         this.ensureNoActiveRoom(input.userId, roomId);
 
         if (room.status !== "RECRUITING") {
@@ -5374,6 +5960,412 @@ export class LocalAtomicRoomRepository implements RoomRepository {
     });
 
     return this.getUserProfileMeta(input.userId);
+  }
+
+  private mapLocalUserToAuthDTO(
+    user: LocalUserRecord,
+    bonus: number
+  ): AuthUserDTO {
+    return {
+      userId: user.userId,
+      nickname: user.nickname,
+      maskedEmail: user.maskedEmail,
+      role: user.role,
+      status: user.status,
+      verified: true,
+      bonus,
+      baseTrustScore: ACCOUNT_BASE_TRUST,
+      trustScore: Math.max(0, Math.min(100, ACCOUNT_BASE_TRUST + bonus)),
+      verifiedAt: user.verifiedAt,
+    };
+  }
+
+  async issueEmailOtp(
+    email: string
+  ): Promise<{ maskedEmail: string; expiresAt: string; code: string }> {
+    const state = this.ensureSeeded();
+    const emailHash = hashEmail(email);
+    const maskedEmail = maskEmail(email);
+
+    if (state.usersByEmailHash!.has(emailHash)) {
+      throw new RoomDomainError(
+        "ALREADY_REGISTERED",
+        "이미 가입된 한양대 이메일입니다. 로그인 탭에서 로그인해 주세요.",
+        409
+      );
+    }
+
+    const nowMs = Date.now();
+    const existingOtp = state.emailOtps!.get(emailHash);
+    if (existingOtp && nowMs - existingOtp.lastSentAtMs < OTP_RESEND_COOLDOWN_MS) {
+      const waitSec = Math.ceil(
+        (OTP_RESEND_COOLDOWN_MS - (nowMs - existingOtp.lastSentAtMs)) / 1000
+      );
+      throw new RoomDomainError(
+        "RATE_LIMITED",
+        `인증번호는 ${waitSec}초 후에 다시 요청할 수 있습니다.`,
+        429
+      );
+    }
+
+    const code = generateOtpCode();
+    const otpHash = hashOtpCode(emailHash, code);
+    const expiresAtMs = nowMs + OTP_TTL_MS;
+    state.emailOtps!.set(emailHash, {
+      emailHash,
+      otpHash,
+      attempts: 0,
+      expiresAtMs,
+      lastSentAtMs: nowMs,
+    });
+
+    return {
+      maskedEmail,
+      expiresAt: new Date(expiresAtMs).toISOString(),
+      code,
+    };
+  }
+
+  async registerWithOtp(input: RegisterAccountInput): Promise<AuthUserDTO> {
+    const state = this.ensureSeeded();
+    const emailHash = hashEmail(input.email);
+    const maskedEmail = maskEmail(input.email);
+
+    if (state.usersByEmailHash!.has(emailHash)) {
+      throw new RoomDomainError(
+        "ALREADY_REGISTERED",
+        "이미 가입된 한양대 이메일입니다. 로그인해 주세요.",
+        409
+      );
+    }
+
+    const otpRecord = state.emailOtps!.get(emailHash);
+    if (!otpRecord) {
+      throw new RoomDomainError(
+        "VALIDATION_ERROR",
+        "먼저 이메일 인증번호를 요청해 주세요.",
+        400
+      );
+    }
+    if (Date.now() > otpRecord.expiresAtMs) {
+      state.emailOtps!.delete(emailHash);
+      throw new RoomDomainError(
+        "VALIDATION_ERROR",
+        "인증번호 유효시간(5분)이 만료되었습니다. 새 인증번호를 발급받아 주세요.",
+        400
+      );
+    }
+    if (otpRecord.attempts >= OTP_MAX_ATTEMPTS) {
+      state.emailOtps!.delete(emailHash);
+      throw new RoomDomainError(
+        "RATE_LIMITED",
+        "인증번호 시도 횟수(5회)를 초과하여 폐기되었습니다. 다시 요청해 주세요.",
+        429
+      );
+    }
+
+    if (!verifyOtpCode(emailHash, input.otpCode, otpRecord.otpHash)) {
+      otpRecord.attempts += 1;
+      if (otpRecord.attempts >= OTP_MAX_ATTEMPTS) {
+        state.emailOtps!.delete(emailHash);
+      }
+      throw new RoomDomainError(
+        "VALIDATION_ERROR",
+        `인증번호가 일치하지 않습니다. (${otpRecord.attempts}/${OTP_MAX_ATTEMPTS}회)`,
+        400
+      );
+    }
+
+    const userId = `u_${crypto.randomBytes(6).toString("hex")}`;
+    const record: LocalUserRecord = {
+      userId,
+      emailHash,
+      maskedEmail,
+      nickname: input.nickname,
+      passwordHash: hashPassword(input.password),
+      role: "USER",
+      status: "ACTIVE",
+      verifiedAt: new Date().toISOString(),
+    };
+    state.usersByUserId!.set(userId, record);
+    state.usersByEmailHash!.set(emailHash, record);
+    state.profileMeta!.set(userId, {
+      nickname: input.nickname,
+      nicknameChangedAt: null,
+    });
+    state.emailOtps!.delete(emailHash);
+
+    return this.mapLocalUserToAuthDTO(record, 0);
+  }
+
+  async loginWithPassword(
+    email: string,
+    password: string
+  ): Promise<AuthUserDTO> {
+    const state = this.ensureSeeded();
+    const emailHash = hashEmail(email);
+    const record = state.usersByEmailHash!.get(emailHash);
+    if (!record || !verifyPassword(password, record.passwordHash)) {
+      throw new RoomDomainError(
+        "UNAUTHORIZED",
+        "이메일 또는 비밀번호가 올바르지 않습니다.",
+        401
+      );
+    }
+    if (record.status === "SUSPENDED") {
+      throw new RoomDomainError(
+        "ACCOUNT_SUSPENDED",
+        "운영 정책 위반으로 이용이 정지된 계정입니다. 관리자에게 문의해 주세요.",
+        403
+      );
+    }
+    const bonus = await this.getUserTrustBonus(record.userId);
+    return this.mapLocalUserToAuthDTO(record, bonus);
+  }
+
+  async getAuthUserById(userId: string): Promise<AuthUserDTO | null> {
+    const state = this.ensureSeeded();
+    const record = state.usersByUserId!.get(userId);
+    if (!record) return null;
+    const bonus = await this.getUserTrustBonus(userId);
+    return this.mapLocalUserToAuthDTO(record, bonus);
+  }
+
+  async adminListOverview(): Promise<AdminOverviewDTO> {
+    this.expireStaleRooms();
+    const state = this.ensureSeeded();
+    const rooms = Array.from(state.rooms.values())
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .slice(0, 40)
+      .map(cloneRoom);
+    const users: AdminUserSummaryDTO[] = [];
+    for (const u of Array.from(state.usersByUserId!.values())) {
+      users.push({
+        userId: u.userId,
+        nickname: u.nickname,
+        maskedEmail: u.maskedEmail,
+        role: u.role,
+        status: u.status,
+        bonus: await this.getUserTrustBonus(u.userId),
+        verifiedAt: u.verifiedAt,
+      });
+    }
+    return { rooms, users };
+  }
+
+  async adminForceDisbandRoom(roomId: string, reason?: string): Promise<RoomDTO> {
+    return this.withRoomLock(roomId, async () => {
+      await Promise.resolve();
+      const state = this.ensureSeeded();
+      const room = state.rooms.get(roomId);
+      if (!room) {
+        throw new RoomDomainError(
+          "ROOM_NOT_FOUND",
+          "존재하지 않는 동승 방입니다.",
+          404
+        );
+      }
+      if (room.status === "COMPLETED" || room.status === "CANCELLED") {
+        throw new RoomDomainError(
+          "SETTLEMENT_LOCKED",
+          "이미 완료되었거나 해산된 택시팟입니다.",
+          409
+        );
+      }
+
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const noticeReason =
+        reason?.trim() || "관리자 직권으로 동승팟이 강제 해산되었습니다.";
+
+      if (room.settlement) {
+        const held = getHeldDeposits(room.settlement.deposits);
+        const nextDeposits =
+          held.length > 0
+            ? refundAllHeldDeposits(
+                room.settlement.deposits,
+                "관리자 강제 해산 · 예치금 100% 자동 환불",
+                nowIso
+              ).nextDeposits
+            : room.settlement.deposits;
+        room.settlement = {
+          ...room.settlement,
+          stage: "IDLE",
+          lockedMemberCount: 0,
+          requiredPayerIds: [],
+          paidUserIds: [],
+          deposits: nextDeposits,
+          collectedEscrowAmount: 0,
+          virtualCardLast4: null,
+          virtualCardExpiresAt: null,
+          depositDeadlineAt: null,
+          settlementDeadlineAt: null,
+          lastEventNotice: noticeReason,
+          updatedAt: nowIso,
+        };
+      }
+
+      room.status = "CANCELLED";
+      room.recruitExpiresAt = null;
+      room.boardingConfirmedAt = null;
+      room.cancelVotes = [];
+      room.cancelledReason = `[관리자 조치] ${noticeReason}`;
+      const arch = computeArchiveExpiresAt("CANCELLED", nowMs);
+      room.archiveExpiresAt = arch ? arch.toISOString() : null;
+      room.messages.push(
+        createSystemMessage(`[관리자 조치] ${noticeReason}`, nowIso)
+      );
+      if (room.messages.length > 50) {
+        room.messages.splice(0, room.messages.length - 50);
+      }
+      room.updatedAt = nowIso;
+      this.releaseRoomMemberLocksLocal(roomId);
+      return cloneRoom(room);
+    });
+  }
+
+  async adminKickMemberFromRoom(
+    roomId: string,
+    targetUserId: string,
+    reason?: string
+  ): Promise<{ room: RoomDTO; cancelled: boolean; refundedCount: number }> {
+    return this.withUserLock(targetUserId, async () => {
+      return this.withRoomLock(roomId, async () => {
+        await Promise.resolve();
+        const state = this.ensureSeeded();
+        const room = state.rooms.get(roomId);
+        if (!room) {
+          throw new RoomDomainError(
+            "ROOM_NOT_FOUND",
+            "존재하지 않는 동승 방입니다.",
+            404
+          );
+        }
+        const idx = room.members.findIndex((m) => m.userId === targetUserId);
+        if (idx === -1) {
+          throw new RoomDomainError(
+            "NOT_A_MEMBER",
+            "해당 사용자는 이 택시팟에 참여하고 있지 않습니다.",
+            404
+          );
+        }
+        if (room.status === "COMPLETED" || room.status === "CANCELLED") {
+          throw new RoomDomainError(
+            "SETTLEMENT_LOCKED",
+            "이미 종료된 택시팟에서는 인원을 내보낼 수 없습니다.",
+            409
+          );
+        }
+
+        const nowMs = Date.now();
+        const nowIso = new Date(nowMs).toISOString();
+        const target = room.members[idx]!;
+        const wasHost = room.hostId === targetUserId;
+        const reasonText = reason?.trim() || "운영 기준 위반으로 내보내기 처리됨";
+
+        let refundedCount = 0;
+        const held = getHeldDeposits(room.settlement?.deposits ?? []);
+        if (held.length > 0 && room.settlement) {
+          const rollback = refundAllHeldDeposits(
+            room.settlement.deposits,
+            "관리자 퇴장 조치 · 예치금 100% 자동 환불",
+            nowIso
+          );
+          refundedCount = rollback.refundedCount;
+          room.settlement = {
+            ...room.settlement,
+            stage: "IDLE",
+            lockedMemberCount: 0,
+            requiredPayerIds: [],
+            paidUserIds: [],
+            deposits: rollback.nextDeposits,
+            collectedEscrowAmount: 0,
+            virtualCardLast4: null,
+            virtualCardExpiresAt: null,
+            depositDeadlineAt: null,
+            settlementDeadlineAt: null,
+            lastEventNotice: `관리자 조치(${target.nickname}님 제외)로 예치금 ${refundedCount}건이 자동 환불되었습니다.`,
+            updatedAt: nowIso,
+          };
+        } else if (room.settlement) {
+          room.settlement = {
+            ...room.settlement,
+            stage: "IDLE",
+            lockedMemberCount: 0,
+            requiredPayerIds: [],
+            paidUserIds: [],
+            collectedEscrowAmount: 0,
+            updatedAt: nowIso,
+          };
+        }
+
+        room.members.splice(idx, 1);
+        room.cancelVotes = room.cancelVotes.filter((id) => id !== targetUserId);
+        room.currentCount = room.members.length;
+        if (state.userActiveLocks?.get(targetUserId) === roomId) {
+          state.userActiveLocks.delete(targetUserId);
+        }
+
+        const cancelled = room.members.length === 0;
+        if (cancelled) {
+          room.status = "CANCELLED";
+          room.recruitExpiresAt = null;
+          room.boardingConfirmedAt = null;
+          room.cancelledReason =
+            "관리자 조치로 마지막 참여자가 제외되어 택시팟이 종료되었습니다.";
+          const arch = computeArchiveExpiresAt("CANCELLED", nowMs);
+          room.archiveExpiresAt = arch ? arch.toISOString() : null;
+        } else {
+          if (wasHost && room.members[0]) {
+            room.members[0].role = "HOST";
+            room.hostId = room.members[0].userId;
+          }
+          room.status = "RECRUITING";
+        }
+
+        room.messages.push(
+          createSystemMessage(
+            `[관리자 조치] ${target.nickname}님이 방에서 제외되었습니다. (${reasonText})`,
+            nowIso
+          )
+        );
+        if (room.messages.length > 50) {
+          room.messages.splice(0, room.messages.length - 50);
+        }
+        room.updatedAt = nowIso;
+
+        return {
+          room: cloneRoom(room),
+          cancelled,
+          refundedCount,
+        };
+      });
+    });
+  }
+
+  async adminSetUserSuspended(
+    targetUserId: string,
+    suspended: boolean
+  ): Promise<AdminUserSummaryDTO> {
+    const state = this.ensureSeeded();
+    const record = state.usersByUserId!.get(targetUserId);
+    if (!record) {
+      throw new RoomDomainError(
+        "ROOM_NOT_FOUND",
+        "해당 계정을 찾을 수 없습니다.",
+        404
+      );
+    }
+    record.status = suspended ? "SUSPENDED" : "ACTIVE";
+    return {
+      userId: record.userId,
+      nickname: record.nickname,
+      maskedEmail: record.maskedEmail,
+      role: record.role,
+      status: record.status,
+      bonus: await this.getUserTrustBonus(targetUserId),
+      verifiedAt: record.verifiedAt,
+    };
   }
 }
 

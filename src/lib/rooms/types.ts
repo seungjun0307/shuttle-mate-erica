@@ -6,6 +6,36 @@ export type MemberRole = "HOST" | "PASSENGER";
 export type StorageMode = "mongodb" | "local-demo";
 export type ReviewTag = "ON_TIME" | "KIND_RIDE" | "FAST_SETTLEMENT";
 export type ReportTag = "NO_SHOW" | "HOST_UNRESPONSIVE" | "RUDE";
+export type UserRole = "USER" | "ADMIN";
+export type AccountStatus = "ACTIVE" | "SUSPENDED";
+
+export interface AuthUserDTO {
+  userId: string;
+  nickname: string;
+  maskedEmail: string;
+  role: UserRole;
+  status: AccountStatus;
+  verified: boolean;
+  bonus: number;
+  baseTrustScore: number;
+  trustScore: number;
+  verifiedAt: string;
+}
+
+export interface AdminUserSummaryDTO {
+  userId: string;
+  nickname: string;
+  maskedEmail: string;
+  role: UserRole;
+  status: AccountStatus;
+  bonus: number;
+  verifiedAt: string;
+}
+
+export interface AdminOverviewDTO {
+  rooms: RoomDTO[];
+  users: AdminUserSummaryDTO[];
+}
 
 export interface RoomMemberDTO {
   userId: string;
@@ -104,6 +134,9 @@ export type RoomErrorCode =
   | "SETTLEMENT_LOCKED"
   | "NOT_A_MEMBER"
   | "FORBIDDEN"
+  | "UNAUTHORIZED"
+  | "ACCOUNT_SUSPENDED"
+  | "ALREADY_REGISTERED"
   | "NO_AVAILABLE_ROOM"
   | "VALIDATION_ERROR"
   | "PAYLOAD_TOO_LARGE"

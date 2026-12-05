@@ -9,9 +9,18 @@ import {
   type ReactNode,
 } from "react";
 import { isHanyangEmail, maskEmail } from "@/lib/privacy";
-import { buildAuthJsonHeaders, ensureSessionToken } from "@/lib/sessionClient";
+import {
+  buildAuthJsonHeaders,
+  clearClientSessionToken,
+  ensureSessionToken,
+  saveClientSessionToken,
+} from "@/lib/sessionClient";
 import { computeEffectiveTrust, fetchUserTrustBonus } from "@/lib/trust";
-import type { UserProfileMetaDTO } from "@/lib/rooms/types";
+import type {
+  AuthUserDTO,
+  UserProfileMetaDTO,
+  UserRole,
+} from "@/lib/rooms/types";
 
 export interface UserSessionProfile {
   userId: string;
@@ -21,6 +30,8 @@ export interface UserSessionProfile {
   trustScore: number;
   baseTrustScore: number;
   verified: boolean;
+  role?: UserRole;
+  isAuthenticated?: boolean;
 }
 
 interface UserSessionContextValue {
@@ -33,6 +44,8 @@ interface UserSessionContextValue {
     nickname: string;
     email?: string;
   }) => Promise<{ ok: boolean; error?: string }>;
+  applyAuthenticatedUser: (authUser: AuthUserDTO, token?: string) => void;
+  logoutAccount: () => Promise<void>;
   switchDemoPersona: (persona: {
     userId: string;
     nickname: string;
@@ -138,36 +151,83 @@ export function UserSessionProvider({ children }: { children: ReactNode }) {
   );
 
   useEffect(() => {
-    try {
-      const saved = window.sessionStorage.getItem(SESSION_STORAGE_KEY);
-      if (saved) {
-        const parsed = JSON.parse(saved) as Partial<UserSessionProfile>;
-        if (parsed.userId && parsed.nickname) {
-          const savedTrust =
-            typeof parsed.trustScore === "number" ? parsed.trustScore : 39;
-          setUser({
-            userId: parsed.userId,
-            nickname: parsed.nickname,
-            maskedEmail: parsed.maskedEmail ?? "hy***@hanyang.ac.kr",
-            trustScore: savedTrust,
-            baseTrustScore:
-              typeof parsed.baseTrustScore === "number"
-                ? parsed.baseTrustScore
-                : savedTrust,
-            verified: Boolean(parsed.verified ?? true),
-          });
+    let active = true;
+    const init = async () => {
+      try {
+        const authRes = await fetch("/api/auth/me", { cache: "no-store" });
+        const authPayload = (await authRes.json().catch(() => null)) as {
+          ok?: boolean;
+          user?: AuthUserDTO | null;
+          token?: string;
+        } | null;
+        if (active && authRes.ok && authPayload?.ok && authPayload.user) {
+          const u = authPayload.user;
+          if (authPayload.token) {
+            saveClientSessionToken(u.userId, authPayload.token);
+          }
+          const profile: UserSessionProfile = {
+            userId: u.userId,
+            nickname: u.nickname,
+            maskedEmail: u.maskedEmail,
+            trustScore: u.trustScore,
+            baseTrustScore: u.baseTrustScore,
+            verified: true,
+            role: u.role,
+            isAuthenticated: true,
+          };
+          window.sessionStorage.setItem(
+            SESSION_STORAGE_KEY,
+            JSON.stringify(profile)
+          );
+          setUser(profile);
           setReady(true);
           return;
         }
+      } catch {
+        // 쿠키 세션 확인 실패 시 탭 세션 폴백
       }
-      const fresh = createRandomTabProfile();
-      window.sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(fresh));
-      setUser(fresh);
-    } catch {
-      setUser(createRandomTabProfile());
-    } finally {
-      setReady(true);
-    }
+
+      if (!active) return;
+      try {
+        const saved = window.sessionStorage.getItem(SESSION_STORAGE_KEY);
+        if (saved) {
+          const parsed = JSON.parse(saved) as Partial<UserSessionProfile>;
+          if (parsed.userId && parsed.nickname) {
+            const savedTrust =
+              typeof parsed.trustScore === "number" ? parsed.trustScore : 39;
+            setUser({
+              userId: parsed.userId,
+              nickname: parsed.nickname,
+              maskedEmail: parsed.maskedEmail ?? "hy***@hanyang.ac.kr",
+              trustScore: savedTrust,
+              baseTrustScore:
+                typeof parsed.baseTrustScore === "number"
+                  ? parsed.baseTrustScore
+                  : savedTrust,
+              verified: Boolean(parsed.verified ?? true),
+              role: parsed.role,
+              isAuthenticated: Boolean(parsed.isAuthenticated),
+            });
+            setReady(true);
+            return;
+          }
+        }
+        const fresh = createRandomTabProfile();
+        window.sessionStorage.setItem(
+          SESSION_STORAGE_KEY,
+          JSON.stringify(fresh)
+        );
+        setUser(fresh);
+      } catch {
+        setUser(createRandomTabProfile());
+      } finally {
+        if (active) setReady(true);
+      }
+    };
+    void init();
+    return () => {
+      active = false;
+    };
   }, []);
 
   const persist = useCallback((next: UserSessionProfile) => {
@@ -377,6 +437,36 @@ export function UserSessionProvider({ children }: { children: ReactNode }) {
     [persist, user]
   );
 
+  const applyAuthenticatedUser = useCallback(
+    (authUser: AuthUserDTO, token?: string) => {
+      if (token) {
+        saveClientSessionToken(authUser.userId, token);
+      }
+      persist({
+        userId: authUser.userId,
+        nickname: authUser.nickname,
+        maskedEmail: authUser.maskedEmail,
+        trustScore: authUser.trustScore,
+        baseTrustScore: authUser.baseTrustScore,
+        verified: true,
+        role: authUser.role,
+        isAuthenticated: true,
+      });
+    },
+    [persist]
+  );
+
+  const logoutAccount = useCallback(async () => {
+    try {
+      await fetch("/api/auth/logout", { method: "POST" });
+    } catch {
+      // 무시
+    }
+    clearClientSessionToken();
+    const fresh = createRandomTabProfile();
+    persist(fresh);
+  }, [persist]);
+
   const switchDemoPersona = useCallback(
     (persona: {
       userId: string;
@@ -392,6 +482,8 @@ export function UserSessionProvider({ children }: { children: ReactNode }) {
         trustScore: persona.trustScore,
         baseTrustScore: persona.trustScore,
         verified: true,
+        role: "USER",
+        isAuthenticated: false,
       });
     },
     [persist]
@@ -406,6 +498,8 @@ export function UserSessionProvider({ children }: { children: ReactNode }) {
         nicknameChangedAt,
         refreshTrust,
         updateProfile,
+        applyAuthenticatedUser,
+        logoutAccount,
         switchDemoPersona,
       }}
     >
