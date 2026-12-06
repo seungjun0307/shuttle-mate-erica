@@ -142,6 +142,7 @@ export type RoomErrorCode =
   | "VALIDATION_ERROR"
   | "PAYLOAD_TOO_LARGE"
   | "RATE_LIMITED"
+  | "CONCURRENT_UPDATE"
   | "INTERNAL_ERROR";
 
 export class RoomDomainError extends Error {

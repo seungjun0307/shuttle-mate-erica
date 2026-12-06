@@ -53,6 +53,7 @@ import {
   DEPOSIT_TIMEOUT_MS,
   HOST_UNRESPONSIVE_GRACE_MS,
   LEGACY_ROOM_TTL_MS,
+  RECRUIT_EXPIRE_GRACE_MS,
   resolveScheduledDepartureAt,
   SETTLEMENT_DEADLINE_MS,
   VIRTUAL_CARD_TTL_MS,
@@ -1731,6 +1732,8 @@ interface ExpirationPatch {
   nextBoardingConfirmedAt: string | null;
   nextCancelVotes: string[];
   nextCancelledReason: string | null;
+  nextMembers?: RoomMemberDTO[];
+  evictedUserIds?: string[];
   systemMessage: RoomMessageDTO;
 }
 
@@ -1841,9 +1844,19 @@ function evaluateRoomExpiration(
         Number.isFinite(Date.parse(room.recruitExpiresAt)) &&
         nowMs > Date.parse(room.recruitExpiresAt);
 
-      if (recruitExpired) {
+      const paidSet = new Set(room.settlement.paidUserIds ?? []);
+      const unpaidIds = (room.settlement.requiredPayerIds ?? []).filter(
+        (uid) => !paidSet.has(uid)
+      );
+      const unpaidSet = new Set(unpaidIds);
+      const remainingMembers = room.members.filter(
+        (m) => !unpaidSet.has(m.userId)
+      );
+      const hostEvicted = unpaidSet.has(room.hostId);
+
+      if (recruitExpired || hostEvicted || remainingMembers.length === 0) {
         const reason =
-          "예치 대기 및 출발 예정 시간이 지나 예치금이 100% 자동 환불되고 종료되었습니다.";
+          "예치 제한 시간(30분)이 지나 예치금이 100% 자동 환불되고 택시팟이 종료되었습니다.";
         return {
           nextStatus: "CANCELLED",
           nextMaxCapacity: room.maxCapacity,
@@ -1871,14 +1884,15 @@ function evaluateRoomExpiration(
         };
       }
 
+      const evictedCount = room.members.length - remainingMembers.length;
       const notice =
         refundedCount > 0
-          ? `예치 제한 시간(30분)이 지나 예치금 ${refundedCount}건(${refundedAmount.toLocaleString("ko-KR")}원)이 100% 환불되고 다시 모집 중으로 전환되었습니다.`
-          : "예치 제한 시간(30분)이 지나 모집 상태로 복귀했습니다.";
+          ? `예치 제한 시간(30분)이 지나 미예치 인원 ${evictedCount}명이 자동 퇴장되고, 예치금 ${refundedCount}건(${refundedAmount.toLocaleString("ko-KR")}원)이 100% 환불되어 다시 모집 중으로 전환되었습니다.`
+          : `예치 제한 시간(30분)이 지나 미예치 인원 ${evictedCount}명이 자동 퇴장되고 다시 모집 중으로 전환되었습니다.`;
 
       return {
         nextStatus: "RECRUITING",
-        nextMaxCapacity: Math.min(4, Math.max(room.maxCapacity, room.members.length + 1)),
+        nextMaxCapacity: Math.min(4, Math.max(room.maxCapacity, remainingMembers.length + 1)),
         nextTotalFare: null,
         nextSettlement: {
           ...room.settlement,
@@ -1899,17 +1913,30 @@ function evaluateRoomExpiration(
         nextBoardingConfirmedAt: null,
         nextCancelVotes: [],
         nextCancelledReason: null,
+        nextMembers: remainingMembers,
+        evictedUserIds: unpaidIds,
         systemMessage: createSystemMessage(notice, nowIso),
       };
     }
     return null;
   }
 
-  // 3) 모집 중(RECRUITING) 또는 예치 전 마감(MATCHED+IDLE): 출발+30분 경과 시 자동 종료 (단 영구 시드 erica_host_* 제외)
+  // 3) 모집 중(RECRUITING) 또는 예치 전 마감(MATCHED+IDLE): 출발+10분 경과 시 자동 종료 (오래된 시드 방 포함)
   let recruitExpireMs: number | null = null;
   if (room.recruitExpiresAt) {
     recruitExpireMs = Date.parse(room.recruitExpiresAt);
-  } else if (!room.hostId.startsWith("erica_host_")) {
+    // 기존 30분 유예로 저장된 모집 방도 출발+10분 기준으로 정리
+    if (room.status === "RECRUITING" && room.scheduledDepartureAt) {
+      const strictMs =
+        Math.max(
+          Date.parse(room.scheduledDepartureAt),
+          Date.parse(room.createdAt)
+        ) + RECRUIT_EXPIRE_GRACE_MS;
+      if (Number.isFinite(strictMs)) {
+        recruitExpireMs = Math.min(recruitExpireMs, strictMs);
+      }
+    }
+  } else {
     recruitExpireMs = Date.parse(room.createdAt) + LEGACY_ROOM_TTL_MS;
   }
 
@@ -1919,7 +1946,7 @@ function evaluateRoomExpiration(
       "모집/출발 시간 만료 · 자동 환불",
       nowIso
     );
-    const reason = "출발 예정 시간(+30분)이 지나 택시팟이 자동 종료되었습니다.";
+    const reason = "출발 예정 시간(+10분)이 지나 택시팟이 자동 종료되었습니다.";
     return {
       nextStatus: "CANCELLED",
       nextMaxCapacity: room.maxCapacity,
@@ -2547,6 +2574,18 @@ class MongoPrismaRoomRepository implements RoomRepository {
         data: {
           status: patch.nextStatus,
           maxCapacity: patch.nextMaxCapacity,
+          ...(patch.nextMembers
+            ? {
+                currentCount: patch.nextMembers.length,
+                members: patch.nextMembers.map((m) => ({
+                  userId: m.userId,
+                  nickname: m.nickname,
+                  role: m.role,
+                  trustScore: m.trustScore,
+                  joinedAt: new Date(m.joinedAt),
+                })),
+              }
+            : {}),
           totalFare: patch.nextTotalFare,
           recruitExpiresAt: patch.nextRecruitExpiresAt
             ? new Date(patch.nextRecruitExpiresAt)
@@ -2576,6 +2615,10 @@ class MongoPrismaRoomRepository implements RoomRepository {
         patch.nextStatus === "CANCELLED"
       ) {
         await this.releaseRoomMemberLocks(dto.id);
+      } else if (patch.evictedUserIds && patch.evictedUserIds.length > 0) {
+        for (const evictedId of patch.evictedUserIds) {
+          await this.releaseUserActiveLock(evictedId, dto.id);
+        }
       }
     }
   }
@@ -3213,7 +3256,17 @@ class MongoPrismaRoomRepository implements RoomRepository {
       status: "RECRUITING",
     });
 
+    const nowMs = Date.now();
     for (const candidate of candidates) {
+      if (candidate.currentCount >= candidate.maxCapacity) {
+        continue;
+      }
+      if (
+        candidate.scheduledDepartureAt &&
+        Date.parse(candidate.scheduledDepartureAt) < nowMs
+      ) {
+        continue;
+      }
       if (candidate.members.some((m) => m.userId === input.userId)) {
         continue;
       }
@@ -3506,114 +3559,143 @@ class MongoPrismaRoomRepository implements RoomRepository {
     roomId: string,
     input: SettlementActionInput
   ): Promise<RoomDTO> {
-    const existing = await this.getRoomById(roomId);
-    if (!existing) {
-      throw new RoomDomainError(
-        "ROOM_NOT_FOUND",
-        "존재하지 않는 동승 방입니다.",
-        404
-      );
-    }
-
-    if (
-      input.action === "reset_demo" &&
-      (existing.status === "COMPLETED" || existing.status === "CANCELLED")
-    ) {
-      await this.ensureMembersHaveNoOtherActiveRoom(existing);
-    }
-
-    const {
-      nextSettlement,
-      nextStatus,
-      nextMaxCapacity,
-      nextTotalFare,
-      nextRecruitExpiresAt,
-      nextBoardingConfirmedAt,
-      nextCancelVotes,
-      nextCancelledReason,
-      clearReviews,
-      systemMessage,
-    } = computeNextSettlementTransition(existing, input);
-
     const prisma = getPrismaClient();
 
-    // A6 동시성 방어: lock_room은 단일 문서 원자적 상태 전이로 뒤늦은 /join 경합을 원천 차단
-    if (input.action === "lock_room" && existing.status === "RECRUITING") {
-      const lockedRaw = (await prisma.$runCommandRaw({
-        findAndModify: "rooms",
-        query: {
-          _id: { $oid: roomId },
-          status: "RECRUITING",
-          hostId: input.userId,
-          currentCount: existing.currentCount,
-        },
-        update: {
-          $set: {
-            status: "MATCHED",
-            maxCapacity: existing.currentCount,
-            updatedAt: { $date: new Date().toISOString() },
-          },
-        },
-        new: true,
-      })) as unknown as { value?: RawMongoRoomDoc | null };
-
-      if (!lockedRaw.value) {
-        const refreshed = await this.getRoomById(roomId);
-        if (refreshed && refreshed.status === "MATCHED") {
-          return refreshed;
-        }
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const existing = await this.getRoomById(roomId);
+      if (!existing) {
         throw new RoomDomainError(
-          "ROOM_NOT_RECRUITING",
-          "참여 인원이 방금 변경되었습니다. 최신 인원을 확인한 뒤 다시 마감해 주세요.",
-          409
+          "ROOM_NOT_FOUND",
+          "존재하지 않는 동승 방입니다.",
+          404
         );
       }
-    }
 
-    const nextMessages = systemMessage
-      ? [...existing.messages, systemMessage].slice(-50)
-      : null;
-
-    const updated = await prisma.room.update({
-      where: { id: roomId },
-      data: {
-        status: nextStatus,
-        maxCapacity: nextMaxCapacity,
-        totalFare: nextTotalFare,
-        recruitExpiresAt: nextRecruitExpiresAt
-          ? new Date(nextRecruitExpiresAt)
-          : null,
-        boardingConfirmedAt: nextBoardingConfirmedAt
-          ? new Date(nextBoardingConfirmedAt)
-          : null,
-        cancelVotes: nextCancelVotes,
-        cancelledReason: nextCancelledReason,
-        archiveExpiresAt: computeArchiveExpiresAt(nextStatus),
-        ...(clearReviews ? { reviews: [] } : {}),
-        ...(nextMessages
-          ? {
-              messages: nextMessages.map((msg) => ({
-                id: msg.id,
-                userId: msg.userId,
-                nickname: msg.nickname,
-                content: msg.content,
-                createdAt: new Date(msg.createdAt),
-              })),
-            }
-          : {}),
-        settlement: toPrismaSettlementInput(nextSettlement),
-      },
-    });
-
-    if (nextStatus === "COMPLETED" || nextStatus === "CANCELLED") {
-      await this.releaseRoomMemberLocks(roomId);
-    } else if (input.action === "reset_demo") {
-      for (const member of existing.members) {
-        await this.acquireUserActiveLock(member.userId, roomId).catch(() => {});
+      if (
+        input.action === "reset_demo" &&
+        (existing.status === "COMPLETED" || existing.status === "CANCELLED")
+      ) {
+        await this.ensureMembersHaveNoOtherActiveRoom(existing);
       }
+
+      const {
+        nextSettlement,
+        nextStatus,
+        nextMaxCapacity,
+        nextTotalFare,
+        nextRecruitExpiresAt,
+        nextBoardingConfirmedAt,
+        nextCancelVotes,
+        nextCancelledReason,
+        clearReviews,
+        systemMessage,
+      } = computeNextSettlementTransition(existing, input);
+
+      let expectedUpdatedAt = new Date(existing.updatedAt);
+
+      // A6 동시성 방어: lock_room은 단일 문서 원자적 상태 전이로 뒤늦은 /join 경합을 원천 차단
+      if (input.action === "lock_room" && existing.status === "RECRUITING") {
+        const lockTs = new Date();
+        const lockedRaw = (await prisma.$runCommandRaw({
+          findAndModify: "rooms",
+          query: {
+            _id: { $oid: roomId },
+            status: "RECRUITING",
+            hostId: input.userId,
+            currentCount: existing.currentCount,
+          },
+          update: {
+            $set: {
+              status: "MATCHED",
+              maxCapacity: existing.currentCount,
+              updatedAt: { $date: lockTs.toISOString() },
+            },
+          },
+          new: true,
+        })) as unknown as { value?: RawMongoRoomDoc | null };
+
+        if (!lockedRaw.value) {
+          const refreshed = await this.getRoomById(roomId);
+          if (refreshed && refreshed.status === "MATCHED") {
+            return refreshed;
+          }
+          throw new RoomDomainError(
+            "ROOM_NOT_RECRUITING",
+            "참여 인원이 방금 변경되었습니다. 최신 인원을 확인한 뒤 다시 마감해 주세요.",
+            409
+          );
+        }
+        expectedUpdatedAt = lockTs;
+      }
+
+      const nextMessages = systemMessage
+        ? [...existing.messages, systemMessage].slice(-50)
+        : null;
+
+      // 낙관적 동시성 제어(CAS): 동시 예치·합의취소·요금확인 시 Lost Update 원천 차단
+      const casResult = await prisma.room.updateMany({
+        where: {
+          id: roomId,
+          updatedAt: expectedUpdatedAt,
+        },
+        data: {
+          status: nextStatus,
+          maxCapacity: nextMaxCapacity,
+          totalFare: nextTotalFare,
+          recruitExpiresAt: nextRecruitExpiresAt
+            ? new Date(nextRecruitExpiresAt)
+            : null,
+          boardingConfirmedAt: nextBoardingConfirmedAt
+            ? new Date(nextBoardingConfirmedAt)
+            : null,
+          cancelVotes: nextCancelVotes,
+          cancelledReason: nextCancelledReason,
+          archiveExpiresAt: computeArchiveExpiresAt(nextStatus),
+          ...(clearReviews ? { reviews: [] } : {}),
+          ...(nextMessages
+            ? {
+                messages: nextMessages.map((msg) => ({
+                  id: msg.id,
+                  userId: msg.userId,
+                  nickname: msg.nickname,
+                  content: msg.content,
+                  createdAt: new Date(msg.createdAt),
+                })),
+              }
+            : {}),
+          settlement: toPrismaSettlementInput(nextSettlement),
+        },
+      });
+
+      if (casResult.count === 0) {
+        // 동시 요청으로 updatedAt이 변경됨 → 최신 상태로 자동 재시도
+        continue;
+      }
+
+      if (nextStatus === "COMPLETED" || nextStatus === "CANCELLED") {
+        await this.releaseRoomMemberLocks(roomId);
+      } else if (input.action === "reset_demo") {
+        for (const member of existing.members) {
+          await this.acquireUserActiveLock(member.userId, roomId).catch(() => {});
+        }
+      }
+
+      const fresh = await this.getRoomById(roomId);
+      if (!fresh) {
+        throw new RoomDomainError(
+          "ROOM_NOT_FOUND",
+          "존재하지 않는 동승 방입니다.",
+          404
+        );
+      }
+      return fresh;
     }
 
-    return mapPrismaRoom(updated);
+    throw new RoomDomainError(
+      "CONCURRENT_UPDATE",
+      "동시에 정산 요청이 몰렸습니다. 최신 상태를 확인한 뒤 다시 시도해 주세요.",
+      409
+    );
   }
 
   async addReviewAtomic(
@@ -5139,6 +5221,10 @@ export class LocalAtomicRoomRepository implements RoomRepository {
 
       room.status = patch.nextStatus;
       room.maxCapacity = patch.nextMaxCapacity;
+      if (patch.nextMembers) {
+        room.members = patch.nextMembers;
+        room.currentCount = patch.nextMembers.length;
+      }
       room.totalFare = patch.nextTotalFare;
       room.settlement = patch.nextSettlement;
       room.recruitExpiresAt = patch.nextRecruitExpiresAt;
@@ -5161,6 +5247,12 @@ export class LocalAtomicRoomRepository implements RoomRepository {
         patch.nextStatus === "CANCELLED"
       ) {
         this.releaseRoomMemberLocksLocal(room.id);
+      } else if (patch.evictedUserIds && patch.evictedUserIds.length > 0) {
+        for (const evictedId of patch.evictedUserIds) {
+          if (state.userActiveLocks?.get(evictedId) === room.id) {
+            state.userActiveLocks.delete(evictedId);
+          }
+        }
       }
     }
   }
@@ -5571,7 +5663,17 @@ export class LocalAtomicRoomRepository implements RoomRepository {
       status: "RECRUITING",
     });
 
+    const nowMs = Date.now();
     for (const candidate of candidates) {
+      if (candidate.currentCount >= candidate.maxCapacity) {
+        continue;
+      }
+      if (
+        candidate.scheduledDepartureAt &&
+        Date.parse(candidate.scheduledDepartureAt) < nowMs
+      ) {
+        continue;
+      }
       if (candidate.members.some((m) => m.userId === input.userId)) {
         continue;
       }

@@ -1,4 +1,4 @@
-export const RECRUIT_EXPIRE_GRACE_MS = 30 * 60 * 1000; // 출발 예정 + 30분 유예
+export const RECRUIT_EXPIRE_GRACE_MS = 10 * 60 * 1000; // 출발 예정 + 10분 유예
 export const DEPOSIT_TIMEOUT_MS = 30 * 60 * 1000; // 모집 마감 후 예치 타임아웃 30분
 export const HOST_UNRESPONSIVE_GRACE_MS = 15 * 60 * 1000; // 출발 + 15분 후 방장 무응답 탈출
 export const VIRTUAL_CARD_TTL_MS = 30 * 60 * 1000; // 1회용 가상카드 유효시간 30분

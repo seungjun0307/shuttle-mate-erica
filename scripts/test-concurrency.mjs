@@ -2002,3 +2002,81 @@ test("계정 고도화: 비밀번호 확인·강도 스키마, 닉네임 중복,
     (err) => err.statusCode === 401
   );
 });
+
+test("동시 예치(2인 동시 클릭)·예치 타임아웃 미예치자 자동 퇴장(4/4 모순 차단)·출발+10분 자동 만료 검증", async () => {
+  // 1) 2명의 동승자가 동시에 pay_deposit 호출 시 2건 모두 정상 반영
+  const r1 = await repo.createRoom({
+    direction: "toCampus",
+    origin: "한대앞역 2번 출구",
+    destination: "셔틀콕",
+    departureTime: "21:30",
+    memo: "동시 예치 테스트",
+    maxCapacity: 3,
+    estimatedFare: 6000,
+    host: { userId: "c_host_1", nickname: "방장1", trustScore: 40 },
+  });
+  await repo.joinRoomAtomic(r1.id, { userId: "c_p1", nickname: "동승1", trustScore: 40 });
+  await repo.joinRoomAtomic(r1.id, { userId: "c_p2", nickname: "동승2", trustScore: 40 });
+  await repo.processSettlementActionAtomic(r1.id, {
+    action: "lock_room",
+    userId: "c_host_1",
+  });
+  await Promise.all([
+    repo.processSettlementActionAtomic(r1.id, { action: "pay_deposit", userId: "c_p1" }),
+    repo.processSettlementActionAtomic(r1.id, { action: "pay_deposit", userId: "c_p2" }),
+  ]);
+  const afterConcurrentPay = await repo.getRoomById(r1.id);
+  assert.equal(afterConcurrentPay.settlement.stage, "HOST_ESCROW_READY");
+  assert.equal(afterConcurrentPay.settlement.paidUserIds.length, 2);
+
+  // 2) 4/4 만석 방에서 예치 30분 타임아웃 시 미예치자 자동 퇴장 → 빈 자리 있는 RECRUITING 복귀
+  const futureDate = new Date(Date.now() + 2 * 60 * 60 * 1000);
+  const kstFuture = new Date(futureDate.getTime() + 9 * 60 * 60 * 1000);
+  const futureHHMM = `${String(kstFuture.getUTCHours()).padStart(2, "0")}:${String(kstFuture.getUTCMinutes()).padStart(2, "0")}`;
+  const r2 = await repo.createRoom({
+    direction: "toCampus",
+    origin: "한대앞역 2번 출구",
+    destination: "셔틀콕",
+    departureTime: futureHHMM,
+    memo: "4/4 타임아웃 퇴장 테스트",
+    maxCapacity: 4,
+    estimatedFare: 6000,
+    host: { userId: "t_host", nickname: "타임방장", trustScore: 40 },
+  });
+  await repo.joinRoomAtomic(r2.id, { userId: "t_p1", nickname: "입금자1", trustScore: 40 });
+  await repo.joinRoomAtomic(r2.id, { userId: "t_p2", nickname: "입금자2", trustScore: 40 });
+  await repo.joinRoomAtomic(r2.id, { userId: "t_p3", nickname: "잠수자3", trustScore: 40 });
+  await repo.processSettlementActionAtomic(r2.id, { action: "lock_room", userId: "t_host" });
+  await repo.processSettlementActionAtomic(r2.id, { action: "pay_deposit", userId: "t_p1" });
+  const r2Collecting = await repo.processSettlementActionAtomic(r2.id, { action: "pay_deposit", userId: "t_p2" });
+
+  // 예치 제한 시간(30분) 경과 시뮬레이션 (모집 만료 시각은 2시간 뒤이므로 아직 유효)
+  const depositDeadlineMs = Date.parse(r2Collecting.settlement.depositDeadlineAt);
+  repo.expireStaleRooms(depositDeadlineMs + 1000);
+  const afterTimeout = await repo.getRoomById(r2.id);
+  assert.equal(afterTimeout.status, "RECRUITING");
+  assert.equal(afterTimeout.currentCount, 3);
+  assert.equal(afterTimeout.maxCapacity, 4);
+  assert.ok(afterTimeout.currentCount < afterTimeout.maxCapacity);
+  assert.equal(afterTimeout.members.some((m) => m.userId === "t_p3"), false);
+  // 퇴장된 잠수자(t_p3)는 락이 해제되어 새 방 생성 가능
+  const r3 = await repo.createRoom({
+    direction: "toStation",
+    origin: "셔틀콕",
+    destination: "한대앞역 2번 출구",
+    departureTime: futureHHMM,
+    memo: "퇴장 후 새 방 생성",
+    maxCapacity: 3,
+    estimatedFare: 6000,
+    host: { userId: "t_p3", nickname: "잠수자3", trustScore: 40 },
+  });
+  assert.equal(r3.status, "RECRUITING");
+
+  // 3) RECRUITING 방 출발+10분 경과 시 자동 CANCELLED 종료
+  const r3DepMs = Date.parse(r3.scheduledDepartureAt);
+  const r3ExpMs = Date.parse(r3.recruitExpiresAt);
+  assert.equal(r3ExpMs - r3DepMs, 10 * 60 * 1000);
+  repo.expireStaleRooms(r3ExpMs + 1000);
+  const expiredR3 = await repo.getRoomById(r3.id);
+  assert.equal(expiredR3.status, "CANCELLED");
+});

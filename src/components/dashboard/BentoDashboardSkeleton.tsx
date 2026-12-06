@@ -72,7 +72,7 @@ export function BentoDashboardSkeleton() {
     refreshing: roomsRefreshing,
     error: roomsError,
     refresh: refreshRooms,
-  } = useRoomsPolling(roomFilter);
+  } = useRoomsPolling("all");
 
   const perPersonFare = Math.round(BASE_TAXI_FARE / splitCount);
   const savedPercent = Math.round(((splitCount - 1) / splitCount) * 100);
@@ -81,6 +81,15 @@ export function BentoDashboardSkeleton() {
       (r.status === "RECRUITING" || r.status === "MATCHED") &&
       r.members.some((m) => m.userId === user.userId)
   );
+  const recruitingRooms = rooms.filter((r) => {
+    if (r.status !== "RECRUITING" || r.currentCount >= r.maxCapacity) {
+      return false;
+    }
+    if (roomFilter !== "all" && r.direction !== roomFilter) {
+      return false;
+    }
+    return true;
+  });
 
   const handleOpenCreateModal = () => {
     if (activeMyRoom) {
@@ -324,7 +333,7 @@ export function BentoDashboardSkeleton() {
                   </h2>
                   <span className="tnum inline-flex items-center gap-1 rounded-full bg-sand-100 px-2 py-0.5 text-[11px] font-semibold text-ink-700">
                     <Users className="h-3 w-3" />
-                    {rooms.length}
+                    {recruitingRooms.length}
                   </span>
                   <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-700">
                     <Radio className="h-3 w-3" />
@@ -470,18 +479,59 @@ export function BentoDashboardSkeleton() {
               />
             )}
 
-            {!roomsLoading && !roomsError && rooms.length === 0 && (
+            {!roomsLoading && !roomsError && activeMyRoom && (
+              <div className="mb-4 rounded-2xl border border-ink-900/20 bg-sand-50/90 p-4 dark:border-stone-700 dark:bg-stone-800/60">
+                <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="rounded-md bg-ink-900 px-2 py-0.5 text-[10px] font-bold text-white">
+                        내 참여 중인 동승팟
+                      </span>
+                      <span
+                        className={cn(
+                          "rounded-md px-2 py-0.5 text-[10px] font-semibold",
+                          activeMyRoom.status === "MATCHED"
+                            ? "bg-emerald-100 text-emerald-800"
+                            : "bg-amber-100 text-amber-800"
+                        )}
+                      >
+                        {activeMyRoom.status === "MATCHED"
+                          ? "매칭 완료"
+                          : "모집 중"}
+                      </span>
+                      <span className="tnum text-xs font-semibold text-ink-600">
+                        {activeMyRoom.departureTime} 출발 ·{" "}
+                        {activeMyRoom.currentCount}/{activeMyRoom.maxCapacity}명
+                      </span>
+                    </div>
+                    <p className="mt-1.5 truncate text-sm font-bold text-ink-900">
+                      {activeMyRoom.origin} → {activeMyRoom.destination}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => router.push(`/rooms/${activeMyRoom.id}`)}
+                    className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-ink-900 px-4 py-2 text-xs font-semibold text-white transition hover:bg-ink-700 active:scale-[0.98]"
+                  >
+                    <span>내 방 바로가기</span>
+                    <ArrowRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {!roomsLoading && !roomsError && recruitingRooms.length === 0 && (
               <EmptyState
-                title="현재 조건에 맞는 택시팟이 없어요"
+                title="현재 입장 가능한 모집 중인 택시팟이 없어요"
                 description="지금 첫 번째 택시팟을 만들어 보세요. 1/N 동승으로 6,000원 택시비를 1,500원으로 줄일 수 있어요."
                 actionLabel="첫 택시팟 만들기"
                 onAction={handleOpenCreateModal}
               />
             )}
 
-            {!roomsLoading && !roomsError && rooms.length > 0 && (
+            {!roomsLoading && !roomsError && recruitingRooms.length > 0 && (
               <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
-                {rooms.map((room) => {
+                {recruitingRooms.map((room) => {
                   const remainingSeats = Math.max(
                     0,
                     room.maxCapacity - room.currentCount
