@@ -75,8 +75,7 @@ export const listRoomsQuerySchema = z
     direction: roomDirectionSchema.optional(),
     status: z
       .enum(["RECRUITING", "MATCHED", "COMPLETED", "CANCELLED", "ALL", "HISTORY"])
-      .optional()
-      .default("RECRUITING"),
+      .optional(),
     memberId: userIdSchema.optional(),
   })
   .strict();

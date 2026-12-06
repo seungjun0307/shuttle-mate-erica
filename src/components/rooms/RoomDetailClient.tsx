@@ -1279,7 +1279,7 @@ export function RoomDetailClient({ roomId }: RoomDetailClientProps) {
                         className={cn(
                           "max-w-[82%] rounded-2xl px-3.5 py-2 text-xs leading-relaxed shadow-xs",
                           isMine
-                            ? "rounded-tr-sm bg-ink-900 text-white dark:bg-stone-700 dark:text-stone-100"
+                            ? "rounded-tr-sm bg-stone-900 text-white dark:bg-stone-700 dark:text-stone-50"
                             : "rounded-tl-sm border border-sand-200 bg-white text-ink-900"
                         )}
                       >
