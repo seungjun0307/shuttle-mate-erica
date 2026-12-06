@@ -415,6 +415,17 @@ export function ProfileModal({ open, onClose }: ProfileModalProps) {
                   );
                 })}
               </div>
+              <button
+                type="button"
+                onClick={async () => {
+                  await logoutAccount();
+                  showToast("비회원(게스트) 상태로 전환했습니다.");
+                  onClose();
+                }}
+                className="mt-2 w-full rounded-xl border border-sand-200 bg-sand-50 px-3 py-2 text-[11px] font-medium text-ink-600 transition hover:bg-sand-100 hover:text-ink-900"
+              >
+                비회원(게스트)으로 전환
+              </button>
             </div>
           )}
 
