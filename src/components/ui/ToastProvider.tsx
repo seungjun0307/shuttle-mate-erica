@@ -60,7 +60,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           role="status"
           aria-live="polite"
           className={cn(
-            "fixed bottom-20 left-1/2 z-50 flex max-w-[90vw] items-center gap-2 rounded-full bg-stone-900/95 px-4 py-2.5 text-xs font-medium text-white shadow-floating backdrop-blur-md animate-toast-in dark:bg-stone-800/95 dark:text-stone-50 sm:bottom-24"
+            "fixed bottom-24 left-1/2 z-50 flex max-w-[90vw] items-center gap-2 rounded-full bg-stone-900/95 px-4 py-2.5 text-xs font-medium text-white shadow-floating backdrop-blur-md animate-toast-in dark:bg-stone-800/95 dark:text-stone-50"
           )}
         >
           {toast.tone === "success" && (

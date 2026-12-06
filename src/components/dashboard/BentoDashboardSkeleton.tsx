@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
   ArrowRight,
@@ -20,6 +20,10 @@ import { Header } from "@/components/layout/Header";
 import { CreateRoomModal } from "@/components/rooms/CreateRoomModal";
 import { ShuttleCountdownCard } from "@/components/shuttle/ShuttleCountdownCard";
 import { BentoCard } from "@/components/ui/BentoCard";
+import {
+  MobileLiquidNav,
+  type MobileNavTab,
+} from "@/components/ui/MobileLiquidNav";
 import { RoomCardSkeleton } from "@/components/ui/Skeleton";
 import { EmptyState, ErrorState } from "@/components/ui/StateDisplay";
 import { useToast } from "@/components/ui/ToastProvider";
@@ -58,6 +62,7 @@ export function BentoDashboardSkeleton() {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyRooms, setHistoryRooms] = useState<RoomDTO[]>([]);
+  const [mobileTab, setMobileTab] = useState<"home" | "pods" | "history">("home");
 
   const { mounted, snapshot, error: shuttleError, retry: retryShuttle } =
     useShuttleCountdown({
@@ -113,6 +118,7 @@ export function BentoDashboardSkeleton() {
 
   const handleJumpToPods = () => {
     setRoomFilter(direction);
+    setMobileTab("pods");
     podsSectionRef.current?.scrollIntoView({
       behavior: "smooth",
       block: "start",
@@ -180,11 +186,7 @@ export function BentoDashboardSkeleton() {
     showToast("실시간 동승 팟 목록을 갱신했습니다.", "success");
   };
 
-  const handleToggleHistory = async () => {
-    const nextOpen = !historyOpen;
-    setHistoryOpen(nextOpen);
-    if (!nextOpen) return;
-
+  const fetchHistory = useCallback(async () => {
     setHistoryLoading(true);
     try {
       const response = await fetch(
@@ -203,6 +205,45 @@ export function BentoDashboardSkeleton() {
     } finally {
       setHistoryLoading(false);
     }
+  }, [showToast, user.userId]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const tabParam = new URLSearchParams(window.location.search).get("tab");
+    if (tabParam === "pods") {
+      setMobileTab("pods");
+    } else if (tabParam === "history") {
+      setMobileTab("history");
+      void fetchHistory();
+    }
+  }, [fetchHistory]);
+
+  const handleToggleHistory = async () => {
+    const nextOpen = !historyOpen;
+    setHistoryOpen(nextOpen);
+    if (!nextOpen) return;
+    await fetchHistory();
+  };
+
+  const handleMobileTabSelect = (tab: MobileNavTab) => {
+    if (tab === "myroom") {
+      if (activeMyRoom) {
+        router.push(`/rooms/${activeMyRoom.id}`);
+        return;
+      }
+      setMobileTab("pods");
+      showToast(
+        "현재 참여 중인 동승팟이 없어요. 모집 중인 팟에 참여하거나 새로 만들어 보세요!"
+      );
+      return;
+    }
+    setMobileTab(tab);
+    if (tab === "history") {
+      void fetchHistory();
+    }
+    if (typeof window !== "undefined") {
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
   };
 
   return (
@@ -212,7 +253,13 @@ export function BentoDashboardSkeleton() {
         statusLabel={snapshot?.statusBadge}
       />
 
-      <main className="grid flex-1 grid-cols-1 gap-4 sm:gap-5 md:grid-cols-3 lg:grid-cols-4">
+      <main className="grid flex-1 grid-cols-1 gap-4 pb-28 sm:gap-5 md:grid-cols-3 md:pb-0 lg:grid-cols-4">
+        <div
+          className={cn(
+            "flex flex-col gap-4 md:contents",
+            mobileTab !== "home" && "hidden md:contents"
+          )}
+        >
         {/* Bento Item 1: 실시간 셔틀 카운트다운 히어로 카드 (2열 차지) */}
         <ShuttleCountdownCard
           direction={direction}
@@ -322,8 +369,16 @@ export function BentoDashboardSkeleton() {
           </div>
         </BentoCard>
 
+        </div>
+
         {/* Bento Item 4: 실시간 3초 Polling 모집 중인 택시팟 목록 */}
-        <div ref={podsSectionRef} className="md:col-span-3 lg:col-span-4">
+        <div
+          ref={podsSectionRef}
+          className={cn(
+            "md:col-span-3 lg:col-span-4",
+            mobileTab !== "pods" && "hidden md:block"
+          )}
+        >
           <BentoCard padding="lg">
             <div className="mb-5 flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
               <div>
@@ -387,6 +442,15 @@ export function BentoDashboardSkeleton() {
                 >
                   <History className="h-3.5 w-3.5" />
                   <span>내 최근 이용 내역</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleOpenCreateModal}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl bg-ink-900 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-ink-700 active:scale-[0.98] md:hidden"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>새 팟 만들기</span>
                 </button>
 
                 <button
@@ -654,10 +718,84 @@ export function BentoDashboardSkeleton() {
             )}
           </BentoCard>
         </div>
+
+        {/* 모바일 전용: 최근 이용 내역 탭 */}
+        {mobileTab === "history" && (
+          <div className="md:hidden">
+            <BentoCard padding="lg">
+              <div className="mb-4 flex items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-base font-bold tracking-ko-tight text-ink-900">
+                    내 최근 이용 내역
+                  </h2>
+                  <p className="mt-0.5 text-xs text-ink-500">
+                    {user.nickname}님의 최근 7일간 정산·종료 내역입니다.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void fetchHistory()}
+                  disabled={historyLoading}
+                  className="inline-flex items-center gap-1 rounded-xl border border-sand-200 bg-white px-2.5 py-1.5 text-xs font-medium text-ink-700"
+                >
+                  <RefreshCw
+                    className={cn("h-3.5 w-3.5", historyLoading && "animate-spin")}
+                  />
+                  <span>새로고침</span>
+                </button>
+              </div>
+              {historyLoading ? (
+                <p className="py-8 text-center text-xs text-ink-500">
+                  이용 내역을 불러오는 중...
+                </p>
+              ) : historyRooms.length === 0 ? (
+                <EmptyState
+                  title="아직 완료되거나 해산된 내역이 없어요"
+                  description="동승을 완료하거나 종료된 방이 7일간 이곳에 기록됩니다."
+                  actionLabel="모집 중인 팟 보기"
+                  onAction={() => setMobileTab("pods")}
+                />
+              ) : (
+                <div className="space-y-2.5">
+                  {historyRooms.map((item) => (
+                    <button
+                      key={`m-hist-${item.id}`}
+                      type="button"
+                      onClick={() => router.push(`/rooms/${item.id}`)}
+                      className="flex w-full items-center justify-between rounded-2xl border border-sand-200 bg-sand-50/70 px-4 py-3 text-left text-xs transition hover:border-ink-900/30"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={cn(
+                              "rounded px-1.5 py-0.5 text-[10px] font-semibold",
+                              item.status === "COMPLETED"
+                                ? "bg-emerald-100 text-emerald-800"
+                                : "bg-sand-200 text-ink-600"
+                            )}
+                          >
+                            {item.status === "COMPLETED" ? "정산완료" : "종료"}
+                          </span>
+                          <span className="tnum text-[11px] font-semibold text-ink-500">
+                            {item.departureTime} 출발
+                          </span>
+                        </div>
+                        <p className="mt-1 truncate font-semibold text-ink-900">
+                          {item.origin} → {item.destination}
+                        </p>
+                      </div>
+                      <ArrowRight className="h-4 w-4 shrink-0 text-ink-400" />
+                    </button>
+                  ))}
+                </div>
+              )}
+            </BentoCard>
+          </div>
+        )}
       </main>
 
-      {/* Bottom Floating CTA */}
-      <div className="pointer-events-none sticky bottom-5 z-20 mt-6 flex justify-center">
+      {/* Bottom Floating CTA (PC/태블릿 전용 — 모바일은 하단 리퀴드 글래스 바 사용) */}
+      <div className="pointer-events-none sticky bottom-5 z-20 mt-6 hidden justify-center md:flex">
         {activeMyRoom ? (
           <button
             type="button"
@@ -683,6 +821,13 @@ export function BentoDashboardSkeleton() {
           </button>
         )}
       </div>
+
+      <MobileLiquidNav
+        activeTab={mobileTab}
+        recruitingCount={recruitingRooms.length}
+        hasActiveMyRoom={Boolean(activeMyRoom)}
+        onSelectTab={handleMobileTabSelect}
+      />
 
       <CreateRoomModal
         open={createOpen}

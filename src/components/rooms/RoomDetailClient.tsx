@@ -38,6 +38,7 @@ import {
 import { MemberReportButtons } from "@/components/rooms/MemberReportButtons";
 import { SettlementFlowCard } from "@/components/settlement/SettlementFlowCard";
 import { BentoCard } from "@/components/ui/BentoCard";
+import { MobileLiquidNav } from "@/components/ui/MobileLiquidNav";
 import { Skeleton } from "@/components/ui/Skeleton";
 import { EmptyState, ErrorState } from "@/components/ui/StateDisplay";
 import { useToast } from "@/components/ui/ToastProvider";
@@ -590,7 +591,7 @@ export function RoomDetailClient({ roomId }: RoomDetailClientProps) {
   };
 
   return (
-    <div className="flex-1 space-y-4 sm:space-y-5">
+    <div className="flex-1 space-y-4 pb-24 sm:space-y-5 md:pb-0">
       {/* 상단 내비게이션 & 동기화 바 */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <Link
@@ -1347,6 +1348,19 @@ export function RoomDetailClient({ roomId }: RoomDetailClientProps) {
           </div>
         </BentoCard>
       </div>
+
+      <MobileLiquidNav
+        activeTab="myroom"
+        hasActiveMyRoom={isMember && !isCancelled && !isCompleted}
+        onSelectTab={(tab) => {
+          if (tab === "home") router.push("/");
+          else if (tab === "pods") router.push("/?tab=pods");
+          else if (tab === "history") router.push("/?tab=history");
+          else if (typeof window !== "undefined") {
+            window.scrollTo({ top: 0, behavior: "smooth" });
+          }
+        }}
+      />
     </div>
   );
 }
