@@ -34,24 +34,45 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   const [mounted, setMounted] = useState(false);
 
   useEffect(() => {
-    try {
-      const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
-      if (saved === "dark" || saved === "light") {
-        setTheme(saved);
-        applyThemeClass(saved);
-      } else {
-        const prefersDark = window.matchMedia(
-          "(prefers-color-scheme: dark)"
-        ).matches;
-        const initial: ThemeMode = prefersDark ? "dark" : "light";
-        setTheme(initial);
-        applyThemeClass(initial);
+    const mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
+
+    const syncFromSystemOrStorage = () => {
+      try {
+        const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+        if (saved === "dark" || saved === "light") {
+          setTheme(saved);
+          applyThemeClass(saved);
+          return;
+        }
+      } catch {
+        // 무시
       }
-    } catch {
-      // 무시
-    } finally {
-      setMounted(true);
+      const next: ThemeMode = mediaQuery.matches ? "dark" : "light";
+      setTheme(next);
+      applyThemeClass(next);
+    };
+
+    syncFromSystemOrStorage();
+    setMounted(true);
+
+    const handleSystemChange = (e: MediaQueryListEvent) => {
+      try {
+        const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+        if (saved === "dark" || saved === "light") return;
+      } catch {
+        // 무시
+      }
+      const next: ThemeMode = e.matches ? "dark" : "light";
+      setTheme(next);
+      applyThemeClass(next);
+    };
+
+    if (typeof mediaQuery.addEventListener === "function") {
+      mediaQuery.addEventListener("change", handleSystemChange);
+      return () => mediaQuery.removeEventListener("change", handleSystemChange);
     }
+    mediaQuery.addListener(handleSystemChange);
+    return () => mediaQuery.removeListener(handleSystemChange);
   }, []);
 
   const toggleTheme = useCallback(() => {
