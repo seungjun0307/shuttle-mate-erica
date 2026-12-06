@@ -155,9 +155,8 @@ export function sumActiveEscrowDeposits(
 
 /**
  * 하차 후 영수증 실결제액 기준으로 1원 오차 없는 복식부기 1/N 최종 정산을 계산합니다.
- * - 동승자 1인 부담금: Math.floor(actualFare / N)
- * - 방장 실부담금: actualFare - actualPerPerson * (N - 1)  (1~3원 잔여분 투명 흡수)
- * - 불변식: hostNetShare + actualPerPerson * passengerCount === actualFare
+ * - 전원 1인 부담금: Math.ceil(actualFare / N) (전원 동일 올림)
+ * - 자투리 기부금: actualPerPerson * N - actualFare (0~3원 잔여분 투명 기부 적립)
  */
 export function calculateFinalSettlement(params: {
   estimatedFare: number;
@@ -182,10 +181,10 @@ export function calculateFinalSettlement(params: {
       : preDepositPerPerson * safeCount;
 
   const actualFare = Math.max(0, Math.round(params.actualFare));
-  const actualPerPerson = Math.floor(actualFare / safeCount);
+  const actualPerPerson = Math.ceil(actualFare / safeCount);
   const hostPayoutAmount =
     mode === "HOST_CARD_ESCROW" ? actualPerPerson * passengerCount : 0;
-  const hostNetShare = actualFare - actualPerPerson * passengerCount;
+  const hostNetShare = actualPerPerson;
 
   const deltaPerPerson = preDepositPerPerson - actualPerPerson;
   const refundPerPerson = deltaPerPerson > 0 ? deltaPerPerson : 0;

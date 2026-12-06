@@ -338,20 +338,20 @@ test("정산 수학 & 파일 검증: 120% 예치·환급·초과 비상예치 �
   assert.equal(overflowCase.refundPerPerson, 0);
   assert.equal(overflowCase.extraChargePerPerson, 200);
 
-  // 2-1) 나누어 떨어지지 않는 요금 복식부기 0원 오차 검증 (5,500원 ÷ 3명 -> 동승자 1,833원 × 2 + 방장 1,834원 = 5,500원)
+  // 2-1) 나누어 떨어지지 않는 요금 전원 올림 정산 검증 (5,500원 ÷ 3명 -> 전원 1,834원 × 3 = 5,502원, 자투리 2원 기부)
   const indivisible = settlement.calculateFinalSettlement({
     estimatedFare: 6000,
     memberCount: 3,
     actualFare: 5500,
     mode: "HOST_CARD_ESCROW",
   });
-  assert.equal(indivisible.actualPerPerson, 1833);
+  assert.equal(indivisible.actualPerPerson, 1834);
   assert.equal(indivisible.hostNetShare, 1834);
-  assert.equal(indivisible.hostPayoutAmount, 3666);
+  assert.equal(indivisible.hostPayoutAmount, 3668);
   assert.equal(
-    indivisible.hostNetShare + indivisible.actualPerPerson * 2,
-    5500,
-    "복식부기 영점 일치: 방장 실부담 + 동승자 실부담 합계는 실요금과 1원도 오차가 없어야 합니다."
+    indivisible.hostNetShare + indivisible.actualPerPerson * 2 - 5500,
+    2,
+    "전원 올림 정산: 남는 자투리 2원은 기부 풀로 적립됩니다."
   );
 
   // 3) 시연용 가상카드 안전 프리픽스 검증 (4000 00)
@@ -962,17 +962,17 @@ test("불변식 ④(이상 고액 차단 & 0원 오차) & 불변식 ⑤(비데�
     (err) => err.code === "VALIDATION_ERROR" && err.statusCode === 400
   );
 
-  // D1: 5,500원 ÷ 3명 = 동승자 1,833원 × 2 + 방장 1,834원 = 5,500원 (1원 오차 없음)
+  // D1: 5,500원 ÷ 3명 = 전원 1,834원 × 3 = 5,502원 (자투리 2원 기부)
   const settled = await repo.processSettlementActionAtomic(room.id, {
     action: "submit_ocr_receipt",
     userId: "host_d",
     actualFare: 5500,
     ocrScenarioLabel: "무오차 정산 검증",
   });
-  assert.equal(settled.settlement.actualPerPerson, 1833);
+  assert.equal(settled.settlement.actualPerPerson, 1834);
   assert.equal(settled.settlement.hostNetShare, 1834);
-  assert.equal(settled.settlement.hostPayoutAmount, 3666);
-  assert.equal(settled.settlement.hostNetShare + settled.settlement.hostPayoutAmount, 5500);
+  assert.equal(settled.settlement.hostPayoutAmount, 3668);
+  assert.equal(settled.settlement.hostNetShare + settled.settlement.hostPayoutAmount - 5500, 2);
 
   // D5: 이미 정산 완료 후 OCR 중복 제출 -> 409 차단
   await assert.rejects(
