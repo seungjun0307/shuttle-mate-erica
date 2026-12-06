@@ -93,7 +93,7 @@ export function Header({ servicePhase, statusLabel }: HeaderProps) {
               </span>
             </div>
             <p className="text-xs text-ink-500">
-              한대앞역 ↔ 캠퍼스 실시간 셔틀 · 택시 동승
+              한대앞역 ↔ 캠퍼스 셔틀 운행 정보 및 택시 동승 매칭
             </p>
           </div>
         </Link>

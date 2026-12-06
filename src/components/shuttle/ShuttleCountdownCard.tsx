@@ -117,6 +117,9 @@ export function ShuttleCountdownCard({
         <div className="mt-6 flex items-center justify-between border-t border-sand-100 pt-4">
           <Skeleton className="h-4 w-40" />
           <Skeleton className="h-4 w-24" />
+          <p className="mt-3 text-[11px] text-ink-400">
+            * 실제 도착 시간은 교통 및 운행 상황에 따라 달라질 수 있습니다.
+          </p>
         </div>
       </BentoCard>
     );
@@ -427,6 +430,9 @@ export function ShuttleCountdownCard({
               </div>
             </div>
           )}
+          <p className="mt-3 text-[11px] text-ink-400">
+            * 실제 도착 시간은 교통 및 운행 상황에 따라 달라질 수 있습니다.
+          </p>
         </div>
       </BentoCard>
 
