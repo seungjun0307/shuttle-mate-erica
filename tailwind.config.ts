@@ -1,6 +1,7 @@
 import type { Config } from "tailwindcss";
 
 const config: Config = {
+  darkMode: "class",
   content: [
     "./src/pages/**/*.{js,ts,jsx,tsx,mdx}",
     "./src/components/**/*.{js,ts,jsx,tsx,mdx}",
@@ -26,18 +27,18 @@ const config: Config = {
       },
       colors: {
         sand: {
-          50: "#FDFCF9",
-          100: "#F7F5F0",
-          200: "#ECE8DF",
-          300: "#DDD7CA",
-          400: "#C5BEB0",
+          50: "rgb(var(--sand-50) / <alpha-value>)",
+          100: "rgb(var(--sand-100) / <alpha-value>)",
+          200: "rgb(var(--sand-200) / <alpha-value>)",
+          300: "rgb(var(--sand-300) / <alpha-value>)",
+          400: "rgb(var(--sand-400) / <alpha-value>)",
         },
         ink: {
-          900: "#191918",
-          850: "#1F1F1E",
-          700: "#3D3C39",
-          500: "#6F6D67",
-          400: "#9A978F",
+          900: "rgb(var(--ink-900) / <alpha-value>)",
+          850: "rgb(var(--ink-850) / <alpha-value>)",
+          700: "rgb(var(--ink-700) / <alpha-value>)",
+          500: "rgb(var(--ink-500) / <alpha-value>)",
+          400: "rgb(var(--ink-400) / <alpha-value>)",
         },
         accent: {
           blue: "#2B59C3",

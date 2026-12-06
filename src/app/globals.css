@@ -2,10 +2,37 @@
 @tailwind components;
 @tailwind utilities;
 
+:root {
+  --sand-50: 253 252 249;
+  --sand-100: 247 245 240;
+  --sand-200: 236 232 223;
+  --sand-300: 221 215 202;
+  --sand-400: 197 190 176;
+  --ink-900: 25 25 24;
+  --ink-850: 31 31 30;
+  --ink-700: 61 60 57;
+  --ink-500: 111 109 103;
+  --ink-400: 154 151 143;
+}
+
+html.dark {
+  color-scheme: dark;
+  --sand-50: 23 23 22;
+  --sand-100: 17 17 16;
+  --sand-200: 38 38 36;
+  --sand-300: 54 54 51;
+  --sand-400: 84 82 77;
+  --ink-900: 244 242 237;
+  --ink-850: 235 232 225;
+  --ink-700: 212 208 199;
+  --ink-500: 163 159 150;
+  --ink-400: 122 119 112;
+}
+
 @layer base {
   html {
-    background-color: #f7f5f0;
-    color: #191918;
+    background-color: rgb(var(--sand-100));
+    color: rgb(var(--ink-900));
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     text-rendering: optimizeLegibility;
@@ -13,16 +40,84 @@
   }
 
   body {
-    background-color: #f7f5f0;
-    color: #191918;
+    background-color: rgb(var(--sand-100));
+    color: rgb(var(--ink-900));
     font-feature-settings: "ss05" 1;
   }
 
   /* 접근성을 위한 부드러운 키보드 포커스 링 */
   :focus-visible {
-    outline: 2px solid #191918;
+    outline: 2px solid rgb(var(--ink-900));
     outline-offset: 2px;
   }
+}
+
+/* 다크 모드 카드·버튼·배지 고대비 자동 매핑 */
+html.dark .bg-white {
+  background-color: #1c1c1b;
+}
+html.dark .bg-white\/95 {
+  background-color: rgba(28, 28, 27, 0.95);
+}
+html.dark .bg-white\/60 {
+  background-color: rgba(28, 28, 27, 0.72);
+}
+html.dark .hover\:bg-white:hover {
+  background-color: #252523;
+}
+html.dark .bg-ink-900.text-white,
+html.dark .bg-ink-900.text-sand-50,
+html.dark .bg-ink-900 .text-white,
+html.dark .hover\:bg-ink-900:hover {
+  color: #141413;
+}
+html.dark .hover\:bg-ink-700:hover {
+  background-color: #dcd8cf;
+}
+html.dark .backdrop-blur-sm.bg-ink-900\/40 {
+  background-color: rgba(0, 0, 0, 0.72);
+}
+
+/* 다크 모드 상태 배지 시인성 보정 */
+html.dark .bg-emerald-50,
+html.dark .bg-emerald-50\/90,
+html.dark .bg-emerald-50\/40,
+html.dark .bg-emerald-100,
+html.dark .bg-emerald-100\/80 {
+  background-color: rgba(16, 185, 129, 0.16);
+}
+html.dark .text-emerald-700,
+html.dark .text-emerald-800 {
+  color: #6ee7b7;
+}
+html.dark .border-emerald-200,
+html.dark .border-emerald-200\/80,
+html.dark .border-emerald-200\/70 {
+  border-color: rgba(16, 185, 129, 0.35);
+}
+
+html.dark .bg-amber-50,
+html.dark .bg-amber-50\/90,
+html.dark .bg-amber-50\/70,
+html.dark .bg-amber-50\/40,
+html.dark .bg-amber-100 {
+  background-color: rgba(245, 158, 11, 0.16);
+}
+html.dark .text-amber-800,
+html.dark .text-amber-900 {
+  color: #fcd34d;
+}
+html.dark .border-amber-200,
+html.dark .border-amber-200\/80,
+html.dark .border-amber-300 {
+  border-color: rgba(245, 158, 11, 0.35);
+}
+
+html.dark .bg-blue-100 {
+  background-color: rgba(59, 130, 246, 0.2);
+}
+html.dark .text-blue-700 {
+  color: #93c5fd;
 }
 
 @layer utilities {
@@ -48,10 +143,10 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #ddd7ca;
+  background: rgb(var(--sand-300));
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #c5beb0;
+  background: rgb(var(--sand-400));
 }

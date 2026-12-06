@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import type { ReactNode } from "react";
 import { UserSessionProvider } from "@/components/auth/UserSessionProvider";
+import { ThemeProvider } from "@/components/theme/ThemeProvider";
 import { ToastProvider } from "@/components/ui/ToastProvider";
 import "./globals.css";
 
@@ -13,8 +14,13 @@ export const metadata: Metadata = {
 export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
-  themeColor: "#F7F5F0",
+  themeColor: [
+    { media: "(prefers-color-scheme: light)", color: "#F7F5F0" },
+    { media: "(prefers-color-scheme: dark)", color: "#111110" },
+  ],
 };
+
+const THEME_INIT_SCRIPT = `(function(){try{var s=localStorage.getItem('shuttle_mate_theme_v1');var d=s?s==='dark':window.matchMedia('(prefers-color-scheme: dark)').matches;if(d){document.documentElement.classList.add('dark');}}catch(e){}})();`;
 
 export default function RootLayout({
   children,
@@ -22,8 +28,9 @@ export default function RootLayout({
   children: ReactNode;
 }>) {
   return (
-    <html lang="ko">
+    <html lang="ko" suppressHydrationWarning>
       <head>
+        <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
         {/* Pretendard Variable (SIL Open Font License 1.1) */}
         <link
           rel="stylesheet"
@@ -33,9 +40,11 @@ export default function RootLayout({
         />
       </head>
       <body className="min-h-screen bg-sand-100 font-sans text-ink-900 antialiased selection:bg-sand-200 selection:text-ink-900">
-        <ToastProvider>
-          <UserSessionProvider>{children}</UserSessionProvider>
-        </ToastProvider>
+        <ThemeProvider>
+          <ToastProvider>
+            <UserSessionProvider>{children}</UserSessionProvider>
+          </ToastProvider>
+        </ThemeProvider>
       </body>
     </html>
   );

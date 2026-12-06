@@ -10,10 +10,12 @@ import {
   LogOut,
   Moon,
   ShieldCheck,
+  Sun,
   UserRound,
 } from "lucide-react";
 import { ProfileModal } from "@/components/auth/ProfileModal";
 import { useUserSession } from "@/components/auth/UserSessionProvider";
+import { useTheme } from "@/components/theme/ThemeProvider";
 import { useToast } from "@/components/ui/ToastProvider";
 import type { ServicePhase } from "@/lib/shuttle";
 import { cn } from "@/lib/cn";
@@ -64,6 +66,7 @@ function getHeaderStatusConfig(
 export function Header({ servicePhase, statusLabel }: HeaderProps) {
   const { showToast } = useToast();
   const { user, logoutAccount } = useUserSession();
+  const { theme, mounted: themeMounted, toggleTheme } = useTheme();
   const router = useRouter();
   const [profileOpen, setProfileOpen] = useState(false);
   const status = getHeaderStatusConfig(servicePhase, statusLabel);
@@ -95,6 +98,28 @@ export function Header({ servicePhase, statusLabel }: HeaderProps) {
         </Link>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={toggleTheme}
+            aria-label={
+              themeMounted && theme === "dark"
+                ? "라이트 모드로 전환"
+                : "다크 모드로 전환"
+            }
+            title={
+              themeMounted && theme === "dark"
+                ? "라이트 모드로 전환"
+                : "다크 모드로 전환"
+            }
+            className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-sand-200 bg-white text-ink-700 shadow-bento transition hover:border-sand-300 hover:bg-sand-50 active:scale-[0.96]"
+          >
+            {themeMounted && theme === "dark" ? (
+              <Sun className="h-3.5 w-3.5 text-amber-400" />
+            ) : (
+              <Moon className="h-3.5 w-3.5 text-ink-600" />
+            )}
+          </button>
+
           {user.role === "ADMIN" && (
             <Link
               href="/admin"
