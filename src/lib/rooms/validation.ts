@@ -4,7 +4,8 @@ import { isHanyangEmail } from "../privacy";
 const TIME_PATTERN = /^([01]\d|2[0-3]):([0-5]\d)$/;
 const ROOM_ID_PATTERN = /^[a-zA-Z0-9_-]{4,40}$/;
 const USER_ID_PATTERN = /^[a-zA-Z0-9_.-]{2,40}$/;
-const DANGEROUS_TEXT_PATTERN = /[<>]|javascript:|data:text\/html/i;
+const DANGEROUS_TEXT_PATTERN =
+  /<\s*\/?\s*(script|iframe|object|embed|svg|img|style|link|meta)\b|on[a-z]+\s*=|javascript:|data:text\/html/i;
 
 /**
  * XSS·제어문자 방어를 위한 서버 측 일반 텍스트 정규화 유틸

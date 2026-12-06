@@ -58,7 +58,7 @@ test("평일 등교 피크(08:27 KST)에는 peak 상태와 다음 셔틀(08:30)�
   assert.equal(snap.dayType, "weekday");
   assert.equal(snap.phase, "peak");
   assert.equal(snap.nextDeparture?.time, "08:30");
-  assert.equal(snap.countdownDisplay, "03:00");
+  assert.equal(snap.countdownDisplay, "3분 0초");
   assert.equal(snap.taxiRecommended, true);
 });
 
@@ -67,7 +67,7 @@ test("평일 일반 주간(14:04 KST)에는 operating 상태를 반환한다", (
   const snap = shuttle.getShuttleCountdown("toCampus", now);
   assert.equal(snap.phase, "operating");
   assert.equal(snap.nextDeparture?.time, "14:10");
-  assert.equal(snap.countdownDisplay, "05:30");
+  assert.equal(snap.countdownDisplay, "5분 30초");
   assert.equal(snap.taxiRecommended, false);
 });
 
@@ -76,7 +76,7 @@ test("평일 하교 피크(17:34 KST, 셔틀콕→한대앞역)에는 peak 상�
   const snap = shuttle.getShuttleCountdown("toStation", now);
   assert.equal(snap.phase, "peak");
   assert.equal(snap.nextDeparture?.time, "17:36");
-  assert.equal(snap.countdownDisplay, "02:00");
+  assert.equal(snap.countdownDisplay, "2분 0초");
   assert.equal(snap.taxiRecommended, true);
 });
 
@@ -85,7 +85,7 @@ test("평일 막차 직전(22:57 KST, 셔틀콕→한대앞역)에는 last_bus_s
   const snap = shuttle.getShuttleCountdown("toStation", now);
   assert.equal(snap.phase, "last_bus_soon");
   assert.equal(snap.nextDeparture?.time, "23:00");
-  assert.equal(snap.countdownDisplay, "03:00");
+  assert.equal(snap.countdownDisplay, "3분 0초");
   assert.equal(snap.taxiRecommended, true);
 });
 
@@ -103,7 +103,7 @@ test("새벽 첫차 전(02:38 KST)에는 before_first 상태와 첫차 카운트
   const snap = shuttle.getShuttleCountdown("toCampus", now);
   assert.equal(snap.phase, "before_first");
   assert.equal(snap.nextDeparture?.time, "08:00");
-  assert.equal(snap.countdownDisplay, "05:22:00");
+  assert.equal(snap.countdownDisplay, "5시간 22분 0초");
   assert.equal(snap.taxiRecommended, true);
 });
 
@@ -114,5 +114,5 @@ test("주말(토요일 14:08 KST)에는 weekend 순환 시간표를 자동 선�
   assert.equal(snap.phase, "operating");
   assert.equal(snap.nextDeparture?.time, "14:30");
   assert.equal(snap.nextDeparture?.busType, "C");
-  assert.equal(snap.countdownDisplay, "22:00");
+  assert.equal(snap.countdownDisplay, "22분 0초");
 });

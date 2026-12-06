@@ -161,17 +161,16 @@ export function formatCountdownSeconds(totalSeconds: number): {
   const hours = Math.floor(safe / 3600);
   const minutes = Math.floor((safe % 3600) / 60);
   const seconds = safe % 60;
-  const pad = (n: number) => String(n).padStart(2, "0");
 
   if (hours > 0) {
     return {
-      display: `${pad(hours)}:${pad(minutes)}:${pad(seconds)}`,
+      display: `${hours}시간 ${minutes}분 ${seconds}초`,
       unitLabel: "후 첫차 출발",
     };
   }
 
   return {
-    display: `${pad(minutes)}:${pad(seconds)}`,
+    display: `${minutes}분 ${seconds}초`,
     unitLabel: "후 출발 예정",
   };
 }
