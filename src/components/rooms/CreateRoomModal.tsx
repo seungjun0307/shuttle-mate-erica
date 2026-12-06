@@ -71,7 +71,7 @@ export function CreateRoomModal({
   useEffect(() => {
     if (!open) return;
     setNowKst(getNowKst());
-    const id = window.setInterval(() => setNowKst(getNowKst()), 30_000);
+    const id = window.setInterval(() => setNowKst(getNowKst()), 10_000);
     return () => window.clearInterval(id);
   }, [open]);
 
