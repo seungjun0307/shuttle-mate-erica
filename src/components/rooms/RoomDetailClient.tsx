@@ -392,6 +392,7 @@ export function RoomDetailClient({ roomId }: RoomDetailClientProps) {
           payload.room.cancelledReason ?? "택시팟이 해산되었습니다.",
           "success"
         );
+        router.push("/");
       } else if (payload.room.status === "CANCELLED") {
         showToast(
           payload.room.cancelledReason ??
@@ -1251,7 +1252,7 @@ export function RoomDetailClient({ roomId }: RoomDetailClientProps) {
                   if (msg.userId === "system") {
                     return (
                       <div key={msg.id} className="flex justify-center py-0.5">
-                        <span className="rounded-full border border-sand-200 bg-white/90 px-3 py-1 text-center text-[11px] font-medium text-ink-600 shadow-xs">
+                        <span className="rounded-full border border-sand-200 bg-white/90 px-3 py-1 text-center text-[11px] font-medium text-ink-600 shadow-xs dark:border-stone-700 dark:bg-stone-800 dark:text-stone-200">
                           {msg.content}
                         </span>
                       </div>
@@ -1278,7 +1279,7 @@ export function RoomDetailClient({ roomId }: RoomDetailClientProps) {
                         className={cn(
                           "max-w-[82%] rounded-2xl px-3.5 py-2 text-xs leading-relaxed shadow-xs",
                           isMine
-                            ? "rounded-tr-sm bg-ink-900 text-white"
+                            ? "rounded-tr-sm bg-ink-900 text-white dark:bg-stone-700 dark:text-stone-100"
                             : "rounded-tl-sm border border-sand-200 bg-white text-ink-900"
                         )}
                       >
