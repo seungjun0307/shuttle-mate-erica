@@ -1,6 +1,7 @@
 import { enforceRateLimit } from "@/lib/api/rateLimit";
 import { jsonError, jsonSuccess, parseJsonBody } from "@/lib/api/response";
 import { assertAuthorizedActor } from "@/lib/api/sessionAuth";
+import { RoomDomainError } from "@/lib/rooms/types";
 import { getRoomRepository } from "@/lib/rooms/repository";
 import { quickMatchSchema } from "@/lib/rooms/validation";
 
@@ -12,6 +13,15 @@ export async function POST(request: Request) {
     const body = await parseJsonBody(request);
     const input = quickMatchSchema.parse(body);
     assertAuthorizedActor(request, input.userId);
+    if (input.userId.startsWith("anon_")) {
+      return jsonError(
+        new RoomDomainError(
+          "UNAUTHORIZED",
+          "한양대 ERICA 학교 이메일 로그인 후 번개 매칭을 이용할 수 있습니다.",
+          401
+        )
+      );
+    }
 
     const repo = getRoomRepository();
     const result = await repo.quickMatchAtomic(input);

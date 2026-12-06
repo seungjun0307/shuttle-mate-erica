@@ -102,6 +102,11 @@ export function BentoDashboardSkeleton() {
   });
 
   const handleOpenCreateModal = () => {
+    if (user.userId.startsWith("anon_")) {
+      showToast("한양대 ERICA 학교 이메일 로그인 후 동승팟을 만들 수 있습니다.", "warning");
+      router.push("/login");
+      return;
+    }
     if (activeMyRoom) {
       showToast(
         `이미 참여 중인 동승팟(${activeMyRoom.origin} → ${activeMyRoom.destination})이 있습니다. 기존 동승팟에서 탈퇴한 후 이용해 주세요.`,
@@ -132,6 +137,11 @@ export function BentoDashboardSkeleton() {
   };
 
   const handleQuickMatch = async () => {
+    if (user.userId.startsWith("anon_")) {
+      showToast("한양대 ERICA 학교 이메일 로그인 후 번개 매칭을 이용할 수 있습니다.", "warning");
+      router.push("/login");
+      return;
+    }
     if (quickMatching) return;
     setQuickMatching(true);
 

@@ -194,6 +194,11 @@ export function RoomDetailClient({ roomId }: RoomDetailClientProps) {
   const kakaoMapUrl = buildKakaoMapDestinationUrl(room.destination);
 
   const handleJoin = async () => {
+    if (user.userId.startsWith("anon_")) {
+      showToast("한양대 ERICA 학교 이메일 로그인 후 동승팟에 참여할 수 있습니다.", "warning");
+      router.push("/login");
+      return;
+    }
     if (joining) return;
     setJoining(true);
     try {
