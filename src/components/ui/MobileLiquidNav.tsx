@@ -34,9 +34,9 @@ export function MobileLiquidNav({
       <nav
         aria-label="모바일 하단 내비게이션"
         className={cn(
-          "pointer-events-auto flex w-full max-w-[400px] items-center justify-between gap-1 rounded-full p-1.5",
+          "pointer-events-auto flex w-full max-w-[366px] items-center justify-between gap-1 rounded-full p-1.5",
           "border border-white/75 bg-white/75 shadow-[0_12px_36px_rgba(15,23,42,0.14),inset_0_1px_0_rgba(255,255,255,0.85)] ring-1 ring-black/[0.06] backdrop-blur-2xl backdrop-saturate-150",
-          "dark:border-white/15 dark:bg-stone-900/78 dark:shadow-[0_14px_38px_rgba(0,0,0,0.52),inset_0_1px_0_rgba(255,255,255,0.12)] dark:ring-white/10"
+          "dark:border-white/15 dark:bg-stone-900/80 dark:shadow-[0_14px_38px_rgba(0,0,0,0.52),inset_0_1px_0_rgba(255,255,255,0.12)] dark:ring-white/10"
         )}
       >
         {NAV_ITEMS.map(({ id, label, Icon }) => {
