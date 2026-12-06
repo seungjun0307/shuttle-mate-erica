@@ -81,9 +81,12 @@ html.dark .backdrop-blur-sm.bg-ink-900\/40 {
 /* 다크 모드 상태 배지 시인성 보정 */
 html.dark .bg-emerald-50,
 html.dark .bg-emerald-50\/90,
+html.dark .bg-emerald-50\/70,
 html.dark .bg-emerald-50\/40,
 html.dark .bg-emerald-100,
-html.dark .bg-emerald-100\/80 {
+html.dark .bg-emerald-100\/90,
+html.dark .bg-emerald-100\/80,
+html.dark .bg-emerald-200\/70 {
   background-color: rgba(16, 185, 129, 0.16);
 }
 html.dark .text-emerald-700,
@@ -100,7 +103,10 @@ html.dark .bg-amber-50,
 html.dark .bg-amber-50\/90,
 html.dark .bg-amber-50\/70,
 html.dark .bg-amber-50\/40,
-html.dark .bg-amber-100 {
+html.dark .bg-amber-100,
+html.dark .bg-amber-100\/90,
+html.dark .bg-amber-200\/70,
+html.dark .bg-amber-200\/80 {
   background-color: rgba(245, 158, 11, 0.16);
 }
 html.dark .text-amber-800,
@@ -111,6 +117,17 @@ html.dark .border-amber-200,
 html.dark .border-amber-200\/80,
 html.dark .border-amber-300 {
   border-color: rgba(245, 158, 11, 0.35);
+}
+
+html.dark .bg-orange-50,
+html.dark .bg-orange-50\/90 {
+  background-color: rgba(249, 115, 22, 0.16);
+}
+html.dark .text-orange-800 {
+  color: #fdba74;
+}
+html.dark .border-orange-200\/80 {
+  border-color: rgba(249, 115, 22, 0.35);
 }
 
 html.dark .bg-blue-100 {
