@@ -2715,12 +2715,15 @@ class MongoPrismaRoomRepository implements RoomRepository {
     }
 
     const isHistory = filter?.status === "HISTORY";
+    const isAll = filter?.status === "ALL";
     const rows = await prisma.room.findMany({
       where,
       orderBy: isHistory
         ? [{ updatedAt: "desc" }]
-        : [{ departureTime: "asc" }, { createdAt: "desc" }],
-      take: isHistory ? 20 : 30,
+        : isAll
+          ? [{ createdAt: "desc" }]
+          : [{ departureTime: "asc" }, { createdAt: "desc" }],
+      take: isHistory ? 20 : isAll ? 100 : 50,
     });
 
     const mapped = rows.map(mapPrismaRoom);

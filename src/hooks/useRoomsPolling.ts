@@ -43,12 +43,13 @@ export function useRoomsPolling(directionFilter?: RoomDirection | "all") {
       abortRef.current = controller;
 
       try {
-        const params = new URLSearchParams({ status: "ALL" });
+        const params = new URLSearchParams();
         if (directionFilter && directionFilter !== "all") {
           params.set("direction", directionFilter);
         }
 
-        const response = await fetch(`/api/rooms?${params.toString()}`, {
+        const query = params.toString();
+        const response = await fetch(query ? `/api/rooms?${query}` : "/api/rooms", {
           cache: "no-store",
           signal: controller.signal,
         });
