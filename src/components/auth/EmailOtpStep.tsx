@@ -87,7 +87,7 @@ export function EmailOtpStep({
             value={email}
             onChange={(e) => onEmailChange(e.target.value)}
             placeholder="student@hanyang.ac.kr"
-            className="min-w-0 flex-1 rounded-xl border border-sand-300 bg-sand-50/70 px-3.5 py-2.5 text-xs outline-none transition focus:border-ink-900 focus:bg-white"
+            className="min-w-0 flex-1 rounded-xl border border-sand-300 bg-sand-50/70 px-3.5 py-2.5 text-xs outline-none transition focus:border-ink-900 focus:bg-white dark:focus:bg-stone-900"
           />
           <button
             type="button"
@@ -147,7 +147,7 @@ export function EmailOtpStep({
               value={otpCode}
               onChange={(e) => onOtpChange(e.target.value.replace(/\D/g, ""))}
               placeholder="123456"
-              className="tnum mt-1 w-full rounded-xl border border-sand-300 bg-sand-50/70 px-3.5 py-2.5 text-xs tracking-widest outline-none transition focus:border-ink-900 focus:bg-white"
+              className="tnum mt-1 w-full rounded-xl border border-sand-300 bg-sand-50/70 px-3.5 py-2.5 text-xs tracking-widest outline-none transition focus:border-ink-900 focus:bg-white dark:focus:bg-stone-900"
             />
           </div>
         </>

@@ -294,7 +294,7 @@ export function CreateRoomModal({
                 maxLength={40}
                 value={origin}
                 onChange={(e) => setOrigin(e.target.value)}
-                className="mt-1.5 w-full rounded-xl border border-sand-300 bg-sand-50/70 px-3 py-2 text-xs font-medium text-ink-900 outline-none transition focus:border-ink-900 focus:bg-white"
+                className="mt-1.5 w-full rounded-xl border border-sand-300 bg-sand-50/70 px-3 py-2 text-xs font-medium text-ink-900 outline-none transition focus:border-ink-900 focus:bg-white dark:focus:bg-stone-900"
               />
               <div className="mt-1.5 flex flex-wrap gap-1">
                 {originPresets.map((item) => (
@@ -330,7 +330,7 @@ export function CreateRoomModal({
                 maxLength={40}
                 value={destination}
                 onChange={(e) => setDestination(e.target.value)}
-                className="mt-1.5 w-full rounded-xl border border-sand-300 bg-sand-50/70 px-3 py-2 text-xs font-medium text-ink-900 outline-none transition focus:border-ink-900 focus:bg-white"
+                className="mt-1.5 w-full rounded-xl border border-sand-300 bg-sand-50/70 px-3 py-2 text-xs font-medium text-ink-900 outline-none transition focus:border-ink-900 focus:bg-white dark:focus:bg-stone-900"
               />
               <div className="mt-1.5 flex flex-wrap gap-1">
                 {destinationPresets.map((item) => (
@@ -522,7 +522,7 @@ export function CreateRoomModal({
               value={memo}
               onChange={(e) => setMemo(e.target.value)}
               placeholder="예: 검은색 숏패딩 입고 2번 출구 에스컬레이터 앞입니다"
-              className="mt-1.5 w-full rounded-xl border border-sand-300 bg-sand-50/70 px-3.5 py-2.5 text-xs text-ink-900 outline-none transition focus:border-ink-900 focus:bg-white"
+              className="mt-1.5 w-full rounded-xl border border-sand-300 bg-sand-50/70 px-3.5 py-2.5 text-xs text-ink-900 outline-none transition focus:border-ink-900 focus:bg-white dark:focus:bg-stone-900"
             />
           </div>
 

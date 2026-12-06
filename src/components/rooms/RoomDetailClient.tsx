@@ -1033,7 +1033,7 @@ export function RoomDetailClient({ roomId }: RoomDetailClientProps) {
                   value={plateInput}
                   onChange={(e) => setPlateInput(e.target.value)}
                   placeholder="예: 경기 31바 1234"
-                  className="min-w-0 flex-1 rounded-xl border border-sand-300 bg-sand-50/80 px-3 py-1.5 text-xs text-ink-900 outline-none focus:border-ink-900 focus:bg-white"
+                  className="min-w-0 flex-1 rounded-xl border border-sand-300 bg-sand-50/80 px-3 py-1.5 text-xs text-ink-900 outline-none focus:border-ink-900 focus:bg-white dark:focus:bg-stone-900"
                 />
                 <button
                   type="submit"
@@ -1216,7 +1216,7 @@ export function RoomDetailClient({ roomId }: RoomDetailClientProps) {
                   value={noticeInput}
                   onChange={(e) => setNoticeInput(e.target.value)}
                   placeholder="상단 고정 공지 입력 (예: 2번 출구 앞 올리브영으로 집합!)"
-                  className="min-w-0 flex-1 rounded-xl border border-sand-200 bg-sand-50/80 px-3 py-1.5 text-[11px] text-ink-900 outline-none focus:border-ink-900 focus:bg-white"
+                  className="min-w-0 flex-1 rounded-xl border border-sand-200 bg-sand-50/80 px-3 py-1.5 text-[11px] text-ink-900 outline-none focus:border-ink-900 focus:bg-white dark:focus:bg-stone-900"
                 />
                 <button
                   type="submit"
@@ -1322,7 +1322,7 @@ export function RoomDetailClient({ roomId }: RoomDetailClientProps) {
                     ? "현재 위치나 옷차림을 입력하세요 (최대 120자)"
                     : "먼저 상단의 [참여하기]를 눌러야 메모를 작성할 수 있습니다"
                 }
-                className="min-w-0 flex-1 rounded-2xl border border-sand-300 bg-sand-50/80 px-4 py-2.5 text-xs text-ink-900 outline-none transition focus:border-ink-900 focus:bg-white disabled:cursor-not-allowed disabled:opacity-60"
+                className="min-w-0 flex-1 rounded-2xl border border-sand-300 bg-sand-50/80 px-4 py-2.5 text-xs text-ink-900 outline-none transition focus:border-ink-900 focus:bg-white dark:focus:bg-stone-900 disabled:cursor-not-allowed disabled:opacity-60"
               />
               <button
                 type="submit"

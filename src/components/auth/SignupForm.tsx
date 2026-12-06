@@ -220,7 +220,7 @@ export function SignupForm() {
               value={nickname}
               onChange={(e) => setNickname(e.target.value)}
               placeholder="예: 에리카컴공26"
-              className="mt-1 w-full rounded-xl border border-sand-300 bg-sand-50/70 px-3.5 py-2.5 text-xs outline-none transition focus:border-ink-900 focus:bg-white"
+              className="mt-1 w-full rounded-xl border border-sand-300 bg-sand-50/70 px-3.5 py-2.5 text-xs outline-none transition focus:border-ink-900 focus:bg-white dark:focus:bg-stone-900"
             />
             <p
               className={cn(

@@ -293,7 +293,7 @@ export function AdminConsoleClient() {
               value={passkey}
               onChange={(e) => setPasskey(e.target.value)}
               placeholder="관리자 인증 키 입력"
-              className="w-full rounded-xl border border-sand-300 bg-sand-50/70 px-3.5 py-2.5 text-xs outline-none focus:border-ink-900 focus:bg-white"
+              className="w-full rounded-xl border border-sand-300 bg-sand-50/70 px-3.5 py-2.5 text-xs outline-none focus:border-ink-900 focus:bg-white dark:focus:bg-stone-900"
             />
             {loginError && (
               <p

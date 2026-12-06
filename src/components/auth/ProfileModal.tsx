@@ -339,7 +339,7 @@ export function ProfileModal({ open, onClose }: ProfileModalProps) {
                   className={cn(
                     "mt-1.5 w-full rounded-xl border border-sand-300 px-3.5 py-2.5 text-xs font-medium outline-none transition",
                     canChangeNickname
-                      ? "bg-sand-50/70 text-ink-900 focus:border-ink-900 focus:bg-white"
+                      ? "bg-sand-50/70 text-ink-900 focus:border-ink-900 focus:bg-white dark:focus:bg-stone-900"
                       : "cursor-not-allowed bg-sand-100 text-ink-400"
                   )}
                 />
@@ -452,7 +452,7 @@ export function ProfileModal({ open, onClose }: ProfileModalProps) {
                     className={cn(
                       "mt-1.5 w-full rounded-xl border border-sand-300 px-3.5 py-2.5 text-xs font-medium outline-none transition",
                       canChangeNickname
-                        ? "bg-sand-50/70 text-ink-900 focus:border-ink-900 focus:bg-white"
+                        ? "bg-sand-50/70 text-ink-900 focus:border-ink-900 focus:bg-white dark:focus:bg-stone-900"
                         : "cursor-not-allowed bg-sand-100 text-ink-400"
                     )}
                   />

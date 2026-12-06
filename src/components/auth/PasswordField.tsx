@@ -60,7 +60,7 @@ export function PasswordField({
           autoComplete={autoComplete}
           placeholder={placeholder}
           maxLength={64}
-          className="w-full rounded-xl border border-sand-300 bg-sand-50/70 py-2.5 pl-3.5 pr-10 text-xs outline-none transition focus:border-ink-900 focus:bg-white"
+          className="w-full rounded-xl border border-sand-300 bg-sand-50/70 py-2.5 pl-3.5 pr-10 text-xs outline-none transition focus:border-ink-900 focus:bg-white dark:focus:bg-stone-900"
         />
         <button
           type="button"
