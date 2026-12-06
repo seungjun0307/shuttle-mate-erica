@@ -81,11 +81,22 @@ export const listRoomsQuerySchema = z
   })
   .strict();
 
+export const ALLOWED_SHUTTLE_STOPS = [
+  "한대앞역 2번 출구",
+  "중앙역 1번 출구",
+  "셔틀콕",
+  "창의인재원 기숙사",
+] as const;
+
+const shuttleStopSchema = z.enum(ALLOWED_SHUTTLE_STOPS, {
+  message: "지정된 셔틀 정류장만 선택할 수 있습니다.",
+});
+
 export const createRoomSchema = z
   .object({
     direction: roomDirectionSchema,
-    origin: safeText(2, 40, "출발지"),
-    destination: safeText(2, 40, "도착지"),
+    origin: shuttleStopSchema,
+    destination: shuttleStopSchema,
     departureTime: z
       .string()
       .trim()
@@ -175,8 +186,8 @@ export const updateRoomPatchSchema = z
   .object({
     userId: userIdSchema,
     taxiPlate: safeText(4, 16, "택시 번호판").optional(),
-    origin: safeText(2, 40, "출발지").optional(),
-    destination: safeText(2, 40, "도착지").optional(),
+    origin: shuttleStopSchema.optional(),
+    destination: shuttleStopSchema.optional(),
     departureTime: z
       .string()
       .trim()

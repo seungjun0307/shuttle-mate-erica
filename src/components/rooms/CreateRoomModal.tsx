@@ -119,7 +119,9 @@ export function CreateRoomModal({
     (l) => l.category === "station"
   );
   const campusLandmarks = ERICA_LANDMARKS.filter(
-    (l) => l.category === "campus"
+    (l) =>
+      l.category === "campus" &&
+      (l.name === "셔틀콕" || l.name === "창의인재원 기숙사")
   );
   const originPresets =
     direction === "toCampus" ? stationLandmarks : campusLandmarks;
@@ -280,33 +282,21 @@ export function CreateRoomModal({
           {/* 출발지 & 도착지 */}
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
-              <label
-                htmlFor="room-origin"
-                className="flex items-center gap-1 text-xs font-semibold text-ink-700"
-              >
+              <span className="flex items-center gap-1 text-xs font-semibold text-ink-700">
                 <MapPin className="h-3.5 w-3.5 text-ink-400" />
                 <span>출발지</span>
-              </label>
-              <input
-                id="room-origin"
-                type="text"
-                required
-                maxLength={40}
-                value={origin}
-                onChange={(e) => setOrigin(e.target.value)}
-                className="mt-1.5 w-full rounded-xl border border-sand-300 bg-sand-50/70 px-3 py-2 text-xs font-medium text-ink-900 outline-none transition focus:border-ink-900 focus:bg-white dark:focus:bg-stone-900"
-              />
-              <div className="mt-1.5 flex flex-wrap gap-1">
+              </span>
+              <div className="mt-2 flex flex-wrap gap-1.5">
                 {originPresets.map((item) => (
                   <button
                     key={item.name}
                     type="button"
                     onClick={() => setOrigin(item.name)}
                     className={cn(
-                      "rounded-lg px-2 py-0.5 text-[10px] font-medium transition",
+                      "rounded-xl border px-3 py-2 text-xs font-medium transition",
                       origin === item.name
-                        ? "bg-ink-900 text-white"
-                        : "bg-sand-100 text-ink-600 hover:bg-sand-200"
+                        ? "border-ink-900 bg-ink-900 text-white"
+                        : "border-sand-300 bg-sand-50/70 text-ink-700 hover:bg-sand-100"
                     )}
                   >
                     {item.name}
@@ -316,33 +306,21 @@ export function CreateRoomModal({
             </div>
 
             <div>
-              <label
-                htmlFor="room-destination"
-                className="flex items-center gap-1 text-xs font-semibold text-ink-700"
-              >
+              <span className="flex items-center gap-1 text-xs font-semibold text-ink-700">
                 <MapPin className="h-3.5 w-3.5 text-accent-amber" />
                 <span>도착지</span>
-              </label>
-              <input
-                id="room-destination"
-                type="text"
-                required
-                maxLength={40}
-                value={destination}
-                onChange={(e) => setDestination(e.target.value)}
-                className="mt-1.5 w-full rounded-xl border border-sand-300 bg-sand-50/70 px-3 py-2 text-xs font-medium text-ink-900 outline-none transition focus:border-ink-900 focus:bg-white dark:focus:bg-stone-900"
-              />
-              <div className="mt-1.5 flex flex-wrap gap-1">
+              </span>
+              <div className="mt-2 flex flex-wrap gap-1.5">
                 {destinationPresets.map((item) => (
                   <button
                     key={item.name}
                     type="button"
                     onClick={() => setDestination(item.name)}
                     className={cn(
-                      "rounded-lg px-2 py-0.5 text-[10px] font-medium transition",
+                      "rounded-xl border px-3 py-2 text-xs font-medium transition",
                       destination === item.name
-                        ? "bg-ink-900 text-white"
-                        : "bg-sand-100 text-ink-600 hover:bg-sand-200"
+                        ? "border-ink-900 bg-ink-900 text-white"
+                        : "border-sand-300 bg-sand-50/70 text-ink-700 hover:bg-sand-100"
                     )}
                   >
                     {item.name}
