@@ -256,7 +256,7 @@ export function SettlementResultView({
 
         {/* 3열 정산 수치 비교 */}
         <div className="mt-4 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-          <div className="rounded-2xl bg-white/90 px-4 py-3">
+          <div className="rounded-2xl bg-white/90 px-4 py-3 dark:bg-stone-900/90">
             <span className="text-[11px] text-ink-400">
               {isHostEscrow
                 ? `방장 계좌 자동 입금 (${passengerCount}명분)`
@@ -284,7 +284,7 @@ export function SettlementResultView({
             )}
           </div>
 
-          <div className="rounded-2xl bg-white/90 px-4 py-3">
+          <div className="rounded-2xl bg-white/90 px-4 py-3 dark:bg-stone-900/90">
             <span className="text-[11px] text-ink-400">
               실측 미터기 1/N ({room.members.length}인 균등)
             </span>
@@ -296,7 +296,7 @@ export function SettlementResultView({
             </span>
           </div>
 
-          <div className="rounded-2xl bg-white/90 px-4 py-3">
+          <div className="rounded-2xl bg-white/90 px-4 py-3 dark:bg-stone-900/90">
             <span className="text-[11px] text-ink-400">
               {isHostEscrow ? "동승자 1인 차액 정산" : "STEP 5 · 최종 차액 정산"}
             </span>
