@@ -2,7 +2,7 @@ import { enforceRateLimit } from "@/lib/api/rateLimit";
 import { jsonError, jsonSuccess, parseJsonBody } from "@/lib/api/response";
 import { assertAuthorizedActor } from "@/lib/api/sessionAuth";
 import { getRoomRepository } from "@/lib/rooms/repository";
-import { RoomDomainError } from "@/lib/rooms/types";
+import { isGuestUserId, RoomDomainError } from "@/lib/rooms/types";
 import {
   isDepartureTooFarInPast,
   resolveScheduledDepartureAt,
@@ -48,7 +48,7 @@ export async function POST(request: Request) {
     const body = await parseJsonBody(request);
     const input = createRoomSchema.parse(body);
     assertAuthorizedActor(request, input.host.userId);
-    if (input.host.userId.startsWith("anon_")) {
+    if (isGuestUserId(input.host.userId)) {
       throw new RoomDomainError(
         "UNAUTHORIZED",
         "한양대 ERICA 학교 이메일 로그인 후 동승팟을 만들 수 있습니다.",

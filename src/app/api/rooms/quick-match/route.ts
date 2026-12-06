@@ -1,7 +1,7 @@
 import { enforceRateLimit } from "@/lib/api/rateLimit";
 import { jsonError, jsonSuccess, parseJsonBody } from "@/lib/api/response";
 import { assertAuthorizedActor } from "@/lib/api/sessionAuth";
-import { RoomDomainError } from "@/lib/rooms/types";
+import { isGuestUserId, RoomDomainError } from "@/lib/rooms/types";
 import { getRoomRepository } from "@/lib/rooms/repository";
 import { quickMatchSchema } from "@/lib/rooms/validation";
 
@@ -13,7 +13,7 @@ export async function POST(request: Request) {
     const body = await parseJsonBody(request);
     const input = quickMatchSchema.parse(body);
     assertAuthorizedActor(request, input.userId);
-    if (input.userId.startsWith("anon_")) {
+    if (isGuestUserId(input.userId)) {
       return jsonError(
         new RoomDomainError(
           "UNAUTHORIZED",

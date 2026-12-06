@@ -145,6 +145,10 @@ export type RoomErrorCode =
   | "CONCURRENT_UPDATE"
   | "INTERNAL_ERROR";
 
+export function isGuestUserId(userId: string): boolean {
+  return userId.startsWith("anon_") || /^erica_(\d+|guest)$/.test(userId);
+}
+
 export class RoomDomainError extends Error {
   public readonly code: RoomErrorCode;
   public readonly statusCode: number;

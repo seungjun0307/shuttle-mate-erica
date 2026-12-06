@@ -33,7 +33,7 @@ import {
   useShuttleCountdown,
   type SimulationPresetId,
 } from "@/hooks/useShuttleCountdown";
-import type { RoomDTO } from "@/lib/rooms/types";
+import { isGuestUserId, type RoomDTO } from "@/lib/rooms/types";
 import { getKstClock, type DayType, type RouteDirection } from "@/lib/shuttle";
 import { cn } from "@/lib/cn";
 import { isTomorrowInKst } from "@/lib/rooms/time";
@@ -102,7 +102,7 @@ export function BentoDashboardSkeleton() {
   });
 
   const handleOpenCreateModal = () => {
-    if (user.userId.startsWith("anon_")) {
+    if (isGuestUserId(user.userId)) {
       showToast("한양대 ERICA 학교 이메일 로그인 후 동승팟을 만들 수 있습니다.", "warning");
       router.push("/login");
       return;
@@ -137,7 +137,7 @@ export function BentoDashboardSkeleton() {
   };
 
   const handleQuickMatch = async () => {
-    if (user.userId.startsWith("anon_")) {
+    if (isGuestUserId(user.userId)) {
       showToast("한양대 ERICA 학교 이메일 로그인 후 번개 매칭을 이용할 수 있습니다.", "warning");
       router.push("/login");
       return;
