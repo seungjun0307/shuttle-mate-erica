@@ -2844,6 +2844,13 @@ class MongoPrismaRoomRepository implements RoomRepository {
   }
 
   async createRoom(input: CreateRoomInput): Promise<RoomDTO> {
+    if ((input.host.trustScore ?? 37) < 35) {
+      throw new RoomDomainError(
+        "FORBIDDEN",
+        "신뢰점수가 35점 미만인 계정은 새 동승팟(방장)을 개설할 수 없습니다.",
+        403
+      );
+    }
     await this.ensureUserNotSuspended(input.host.userId);
     await this.ensureNoActiveRoom(input.host.userId);
     const pendingRoomId = `pending-${crypto.randomBytes(6).toString("hex")}`;
@@ -3250,6 +3257,13 @@ class MongoPrismaRoomRepository implements RoomRepository {
   }
 
   async quickMatchAtomic(input: QuickMatchInput): Promise<JoinRoomResult> {
+    if ((input.trustScore ?? 37) < 32) {
+      throw new RoomDomainError(
+        "FORBIDDEN",
+        "신뢰점수가 32점 미만인 계정은 번개 자동 매칭을 이용할 수 없습니다.",
+        403
+      );
+    }
     await this.ensureNoActiveRoom(input.userId);
     const candidates = await this.listRooms({
       direction: input.direction,
@@ -5352,6 +5366,13 @@ export class LocalAtomicRoomRepository implements RoomRepository {
 
   async createRoom(input: CreateRoomInput): Promise<RoomDTO> {
     return this.withUserLock(input.host.userId, async () => {
+      if ((input.host.trustScore ?? 37) < 35) {
+        throw new RoomDomainError(
+          "FORBIDDEN",
+          "신뢰점수가 35점 미만인 계정은 새 동승팟(방장)을 개설할 수 없습니다.",
+          403
+        );
+      }
       this.ensureUserNotSuspendedLocal(input.host.userId);
       this.ensureNoActiveRoom(input.host.userId);
       const state = this.ensureSeeded();
@@ -5657,6 +5678,13 @@ export class LocalAtomicRoomRepository implements RoomRepository {
   }
 
   async quickMatchAtomic(input: QuickMatchInput): Promise<JoinRoomResult> {
+    if ((input.trustScore ?? 37) < 32) {
+      throw new RoomDomainError(
+        "FORBIDDEN",
+        "신뢰점수가 32점 미만인 계정은 번개 자동 매칭을 이용할 수 없습니다.",
+        403
+      );
+    }
     await this.ensureNoActiveRoom(input.userId);
     const candidates = await this.listRooms({
       direction: input.direction,

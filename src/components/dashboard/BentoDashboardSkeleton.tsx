@@ -34,7 +34,7 @@ import {
   type SimulationPresetId,
 } from "@/hooks/useShuttleCountdown";
 import type { RoomDTO } from "@/lib/rooms/types";
-import type { DayType, RouteDirection } from "@/lib/shuttle";
+import { getKstClock, type DayType, type RouteDirection } from "@/lib/shuttle";
 import { cn } from "@/lib/cn";
 import { isTomorrowInKst } from "@/lib/rooms/time";
 
@@ -79,7 +79,12 @@ export function BentoDashboardSkeleton() {
     refresh: refreshRooms,
   } = useRoomsPolling("all");
 
-  const perPersonFare = Math.round(BASE_TAXI_FARE / splitCount);
+  const currentHourKst = mounted ? getKstClock(new Date()).hours : 12;
+  const isNightSurcharge = currentHourKst >= 23 || currentHourKst < 4;
+  const effectiveBaseFare = isNightSurcharge
+    ? Math.round(BASE_TAXI_FARE * 1.2)
+    : BASE_TAXI_FARE;
+  const perPersonFare = Math.ceil(effectiveBaseFare / splitCount);
   const savedPercent = Math.round(((splitCount - 1) / splitCount) * 100);
   const activeMyRoom = rooms.find(
     (r) =>
@@ -351,7 +356,8 @@ export function BentoDashboardSkeleton() {
             </div>
 
             <div className="mt-3.5 rounded-2xl border border-sand-200/70 bg-sand-50 p-3 text-[11px] leading-relaxed text-ink-500">
-              편도 약 {BASE_TAXI_FARE.toLocaleString("ko-KR")}원 기준
+              편도 약 {effectiveBaseFare.toLocaleString("ko-KR")}원 기준
+              {isNightSurcharge ? " (안산시 심야 할증 +20%)" : ""}
               <br />
               <strong className="font-semibold text-ink-900">
                 {splitCount}인 분담 시 {savedPercent}% 절약
