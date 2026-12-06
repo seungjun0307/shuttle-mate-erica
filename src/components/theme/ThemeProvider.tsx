@@ -10,9 +10,11 @@ import {
 } from "react";
 
 export type ThemeMode = "light" | "dark";
+export type ThemePreference = "system" | "light" | "dark";
 
 interface ThemeContextValue {
   theme: ThemeMode;
+  preference: ThemePreference;
   mounted: boolean;
   toggleTheme: () => void;
 }
@@ -30,38 +32,44 @@ function applyThemeClass(mode: ThemeMode) {
 }
 
 export function ThemeProvider({ children }: { children: ReactNode }) {
+  const [preference, setPreference] = useState<ThemePreference>("system");
   const [theme, setTheme] = useState<ThemeMode>("light");
   const [mounted, setMounted] = useState(false);
 
   useEffect(() => {
     const mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
 
-    const syncFromSystemOrStorage = () => {
+    const resolveAndApply = (pref: ThemePreference) => {
+      const resolved: ThemeMode =
+        pref === "system" ? (mediaQuery.matches ? "dark" : "light") : pref;
+      setTheme(resolved);
+      applyThemeClass(resolved);
+    };
+
+    let initialPref: ThemePreference = "system";
+    try {
+      const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+      if (saved === "dark" || saved === "light" || saved === "system") {
+        initialPref = saved;
+      }
+    } catch {
+      // 무시
+    }
+    setPreference(initialPref);
+    resolveAndApply(initialPref);
+    setMounted(true);
+
+    const handleSystemChange = (e: MediaQueryListEvent) => {
+      let currentPref: ThemePreference = "system";
       try {
         const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
-        if (saved === "dark" || saved === "light") {
-          setTheme(saved);
-          applyThemeClass(saved);
-          return;
+        if (saved === "dark" || saved === "light" || saved === "system") {
+          currentPref = saved;
         }
       } catch {
         // 무시
       }
-      const next: ThemeMode = mediaQuery.matches ? "dark" : "light";
-      setTheme(next);
-      applyThemeClass(next);
-    };
-
-    syncFromSystemOrStorage();
-    setMounted(true);
-
-    const handleSystemChange = (e: MediaQueryListEvent) => {
-      try {
-        const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
-        if (saved === "dark" || saved === "light") return;
-      } catch {
-        // 무시
-      }
+      if (currentPref !== "system") return;
       const next: ThemeMode = e.matches ? "dark" : "light";
       setTheme(next);
       applyThemeClass(next);
@@ -76,20 +84,33 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const toggleTheme = useCallback(() => {
-    setTheme((prev) => {
-      const next: ThemeMode = prev === "dark" ? "light" : "dark";
-      applyThemeClass(next);
+    setPreference((prev) => {
+      const nextPref: ThemePreference =
+        prev === "system" ? "dark" : prev === "dark" ? "light" : "system";
+      const prefersDark = window.matchMedia(
+        "(prefers-color-scheme: dark)"
+      ).matches;
+      const resolved: ThemeMode =
+        nextPref === "system" ? (prefersDark ? "dark" : "light") : nextPref;
+      setTheme(resolved);
+      applyThemeClass(resolved);
       try {
-        window.localStorage.setItem(THEME_STORAGE_KEY, next);
+        if (nextPref === "system") {
+          window.localStorage.removeItem(THEME_STORAGE_KEY);
+        } else {
+          window.localStorage.setItem(THEME_STORAGE_KEY, nextPref);
+        }
       } catch {
         // 무시
       }
-      return next;
+      return nextPref;
     });
   }, []);
 
   return (
-    <ThemeContext.Provider value={{ theme, mounted, toggleTheme }}>
+    <ThemeContext.Provider
+      value={{ theme, preference, mounted, toggleTheme }}
+    >
       {children}
     </ThemeContext.Provider>
   );

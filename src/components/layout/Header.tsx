@@ -8,6 +8,7 @@ import {
   CarTaxiFront,
   Flame,
   LogOut,
+  Monitor,
   Moon,
   ShieldCheck,
   Sun,
@@ -66,7 +67,7 @@ function getHeaderStatusConfig(
 export function Header({ servicePhase, statusLabel }: HeaderProps) {
   const { showToast } = useToast();
   const { user, logoutAccount } = useUserSession();
-  const { theme, mounted: themeMounted, toggleTheme } = useTheme();
+  const { theme, preference, mounted: themeMounted, toggleTheme } = useTheme();
   const router = useRouter();
   const [profileOpen, setProfileOpen] = useState(false);
   const status = getHeaderStatusConfig(servicePhase, statusLabel);
@@ -102,18 +103,27 @@ export function Header({ servicePhase, statusLabel }: HeaderProps) {
             type="button"
             onClick={toggleTheme}
             aria-label={
-              themeMounted && theme === "dark"
-                ? "라이트 모드로 전환"
-                : "다크 모드로 전환"
+              !themeMounted || preference === "system"
+                ? "테마: 시스템 자동 (클릭하여 다크 모드)"
+                : preference === "dark"
+                  ? "테마: 다크 모드 (클릭하여 라이트 모드)"
+                  : "테마: 라이트 모드 (클릭하여 시스템 자동)"
             }
             title={
-              themeMounted && theme === "dark"
-                ? "라이트 모드로 전환"
-                : "다크 모드로 전환"
+              !themeMounted || preference === "system"
+                ? "테마: 시스템 자동"
+                : preference === "dark"
+                  ? "테마: 다크 모드"
+                  : "테마: 라이트 모드"
             }
-            className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-sand-200 bg-white text-ink-700 shadow-bento transition hover:border-sand-300 hover:bg-sand-50 active:scale-[0.96]"
+            className="inline-flex h-8 items-center gap-1 rounded-full border border-sand-200 bg-white px-2.5 text-[11px] font-semibold text-ink-700 shadow-bento transition hover:border-sand-300 hover:bg-sand-50 active:scale-[0.96]"
           >
-            {themeMounted && theme === "dark" ? (
+            {!themeMounted || preference === "system" ? (
+              <>
+                <Monitor className="h-3.5 w-3.5 text-ink-500" />
+                <span className="hidden sm:inline">자동</span>
+              </>
+            ) : theme === "dark" ? (
               <Sun className="h-3.5 w-3.5 text-amber-400" />
             ) : (
               <Moon className="h-3.5 w-3.5 text-ink-600" />
